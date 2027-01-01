@@ -161,7 +161,7 @@ func (e *Engine) Invite(ctx context.Context, alias, peerID, label string, mode M
 
 func (e *Engine) writeJoining(ctx context.Context, alias, peerID, label string, mode Mode, by string) error {
 	raw, err := Folder{Label: label, Mode: mode, State: FolderJoining, Brings: -1,
-		AddedBy: by, AddedAt: e.cfg.Now().UTC().Format(time.RFC3339)}.Encode()
+		AddedBy: by, AddedAt: e.cfg.Now().UTC().Format(time.RFC3339Nano)}.Encode()
 	if err != nil {
 		return err
 	}
@@ -382,6 +382,27 @@ func (e *Engine) Pass(ctx context.Context, alias string) (*Report, error) {
 		}
 		f = e.folder(alias)
 	}
+	// Whose notes are these? "This file was in sync here" is a statement
+	// about one membership. A node that left the set and came back -- by its
+	// own Unshare and Share, or removed and added by another member -- holds
+	// notes about a membership that ended, and acting on them turns every
+	// file it no longer has into a delete for the whole set. So notes that
+	// name another membership are dropped, and the folder meets the set as
+	// if for the first time, which deletes nothing.
+	//
+	// Notes that name no membership were written before the field existed.
+	// For an active folder they are adopted, so an upgrade changes nothing;
+	// for a joining one they cannot be about this join and are dropped.
+	membership := own.AddedAt + "|" + own.AddedBy
+	f.mu.Lock()
+	if f.state.Member != membership {
+		if f.state.Member != "" || own.State == FolderJoining {
+			f.state.Synced = map[string]Synced{}
+		}
+		f.state.Member = membership
+	}
+	f.mu.Unlock()
+
 	for k, why := range v.skipped {
 		rep.Skipped[k] = why
 	}

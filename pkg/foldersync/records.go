@@ -67,7 +67,7 @@ type Folder struct {
 	State   FolderState `json:"state"`
 	Brings  int64       `json:"brings"` // bytes this node holds that the set does not, while joining
 	AddedBy string      `json:"addedBy"`
-	AddedAt string      `json:"addedAt"` // RFC 3339; informational, never compared
+	AddedAt string      `json:"addedAt"` // RFC 3339 with nanoseconds; with AddedBy it names one membership (AliasState.Member)
 }
 
 // EntryState is where a version of a file stands.

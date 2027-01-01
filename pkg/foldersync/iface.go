@@ -100,6 +100,11 @@ type HashEntry struct {
 // AliasState is what one node remembers about one of its folders between
 // passes. It is local: it never enters the replicated store.
 type AliasState struct {
+	// Member names the membership these notes are about: the folder record's
+	// AddedAt and AddedBy. A node that leaves a set and comes back has a new
+	// record, and what it remembered under the old one no longer applies --
+	// see Engine.Pass. Empty in notes written before this field existed.
+	Member string               `json:"member,omitempty"`
 	Synced map[string]Synced    `json:"synced"`
 	Hashes map[string]HashEntry `json:"hashes"`
 }

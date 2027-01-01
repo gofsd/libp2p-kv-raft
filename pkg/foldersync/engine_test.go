@@ -688,3 +688,64 @@ func TestAFileLeftAloneWhileBeingWrittenIsComeBackFor(t *testing.T) {
 		t.Fatalf("entry: %+v", en)
 	}
 }
+
+// A node that leaves a set and comes back is meeting it for the first time
+// again. What it remembered from before is about a membership that ended: a
+// file it had then and does not have now was not "deleted here" in any sense
+// the set should act on, and treating it so removed the file from every other
+// node. Found on a phone, 2027-01-01: unshare, empty the folder, share the
+// same alias, and the desktop's copy was deleted.
+func TestComingBackToASetDeletesNothing(t *testing.T) {
+	c, a, b := pair(t)
+	a.write("doc.txt", "shared")
+	c.settle(a, b)
+	if err := b.eng.Unshare(context.Background(), alias, "peer-b"); err != nil {
+		t.Fatal(err)
+	}
+	b.remove("doc.txt") // no longer shared: its owner may do as they like with it
+	b.share(ModeBoth)
+	c.settle(a, b)
+	if a.files()["doc.txt"] != "shared" {
+		t.Fatalf("a lost a file because b left, emptied its folder and came back:\n%s", show(a.files()))
+	}
+	if b.files()["doc.txt"] != "shared" {
+		t.Fatalf("b did not get the file back:\n%s", show(b.files()))
+	}
+}
+
+// The same, when it was another member that removed the node and added it
+// again -- the node itself ran no command either time, so nothing local ever
+// had the chance to forget.
+func TestBeingRemovedAndAddedAgainDeletesNothing(t *testing.T) {
+	c, a, b := pair(t)
+	a.write("doc.txt", "shared")
+	c.settle(a, b)
+	if err := a.eng.Unshare(context.Background(), alias, "peer-b"); err != nil {
+		t.Fatal(err)
+	}
+	if rep := b.pass(); rep.State != "absent" {
+		t.Fatalf("b's state = %s", rep.State)
+	}
+	b.remove("doc.txt")
+	b.eng.cfg.OpenStore = func(string, string) (Store, error) { return b.store, nil }
+	if err := a.eng.Invite(context.Background(), alias, "peer-b", "b again", ModeBoth); err != nil {
+		t.Fatal(err)
+	}
+	c.settle(a, b)
+	if a.files()["doc.txt"] != "shared" || b.files()["doc.txt"] != "shared" {
+		t.Fatalf("a removed and re-added node cost the set a file:\na:\n%sb:\n%s", show(a.files()), show(b.files()))
+	}
+}
+
+// And the other side of that rule: a member that simply restarts keeps what
+// it remembered, so a file deleted while it was a member is still a delete.
+func TestADeleteByAMemberThatNeverLeftStillCounts(t *testing.T) {
+	c, a, b := pair(t)
+	a.write("doc.txt", "shared")
+	c.settle(a, b)
+	b.remove("doc.txt")
+	c.settle(a, b)
+	if _, still := a.files()["doc.txt"]; still {
+		t.Fatalf("a delete by a member was not carried:\n%s", show(a.files()))
+	}
+}
