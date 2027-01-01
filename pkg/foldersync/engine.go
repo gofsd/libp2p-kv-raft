@@ -41,6 +41,7 @@ type Engine struct {
 	mu      sync.Mutex
 	folders map[string]*folder
 	counter uint64
+	nudge   *nudgeSet
 }
 
 type promise struct {
@@ -68,7 +69,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Engine{cfg: cfg, folders: map[string]*folder{}, counter: uint64(cfg.Now().UnixNano())}, nil
+	return &Engine{cfg: cfg, folders: map[string]*folder{}, counter: uint64(cfg.Now().UnixNano()), nudge: newNudgeSet()}, nil
 }
 
 func (e *Engine) seqOp(alias string) Op {
