@@ -196,7 +196,7 @@ func StatusKey(alias, peerID string) string {
 
 // ParsedKey is what a key under KeyPrefix names.
 type ParsedKey struct {
-	Kind     string // "folder", "index", "ack" or "status"
+	Kind     string // "folder", "index", "ack", "status" or "seq"
 	Alias    string
 	PathHash string // index and ack
 	PeerID   string // folder, ack and status
@@ -222,6 +222,8 @@ func ParseKey(key string) (parsed ParsedKey, ok bool) {
 		return ParsedKey{Kind: "index", Alias: parts[1], PathHash: parts[2]}, true
 	case len(parts) == 4 && parts[0] == "ack":
 		return ParsedKey{Kind: "ack", Alias: parts[1], PathHash: parts[2], PeerID: parts[3]}, true
+	case len(parts) == 2 && parts[0] == "seq":
+		return ParsedKey{Kind: "seq", Alias: parts[1]}, true
 	case len(parts) == 3 && parts[0] == "status":
 		return ParsedKey{Kind: "status", Alias: parts[1], PeerID: parts[2]}, true
 	}
