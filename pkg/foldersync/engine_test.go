@@ -2,8 +2,11 @@ package foldersync
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAFileAddedOnOneNodeReachesTheOther(t *testing.T) {
@@ -646,5 +649,42 @@ func TestAProposalIsNotCarriedForBytesThatChanged(t *testing.T) {
 	c.settle(a, b)
 	if b.files()["draft.txt"] != "second draft, rewritten before anybody answered" {
 		t.Fatalf("b holds:\n%s", show(b.files()))
+	}
+}
+
+// A file that is still being written is left alone -- and then somebody has
+// to come back for it. Its last write has already been reported, so without
+// a second look it would wait for the slow scan, ten minutes on a phone.
+func TestAFileLeftAloneWhileBeingWrittenIsComeBackFor(t *testing.T) {
+	c := newCluster(t)
+	a := c.add("peer-a")
+	a.eng.cfg.Now = time.Now // this test is about real time
+	a.eng.cfg.Quiet = 300 * time.Millisecond
+	a.share(ModeBoth)
+	c.settle(a)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	published := make(chan struct{}, 4)
+	go a.eng.Run(ctx, RunOptions{PollInterval: 20 * time.Millisecond, ScanInterval: time.Hour,
+		OnReport: func(r *Report) {
+			if len(r.Published) > 0 {
+				published <- struct{}{}
+			}
+		}})
+	time.Sleep(100 * time.Millisecond) // let the first scan pass
+
+	full := filepath.Join(a.dir, "fresh.txt")
+	if err := os.WriteFile(full, []byte("just written"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a.eng.Nudge(alias) // what a folder watch does, once, at the write
+	select {
+	case <-published:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the file was never published: nothing came back for it after it went quiet")
+	}
+	if en := c.entry("fresh.txt"); en == nil || en.State != EntryCommitted {
+		t.Fatalf("entry: %+v", en)
 	}
 }

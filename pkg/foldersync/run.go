@@ -133,6 +133,13 @@ func (e *Engine) Run(ctx context.Context, opts RunOptions) {
 			if rep.State == "absent" && e.folder(a) == nil {
 				w.Unwatch(a)
 			}
+			if len(rep.Busy) > 0 {
+				// A file was still being written and was left alone. Nothing
+				// else will say when it has gone quiet -- its last write has
+				// already been reported -- so look again once it must have.
+				alias := a
+				time.AfterFunc(e.cfg.Quiet+100*time.Millisecond, func() { e.Nudge(alias) })
+			}
 			if opts.OnReport != nil && rep.worthShowing() {
 				opts.OnReport(rep)
 			}
