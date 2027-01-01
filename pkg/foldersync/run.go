@@ -85,10 +85,18 @@ func (e *Engine) Run(ctx context.Context, opts RunOptions) {
 	ticker := time.NewTicker(opts.PollInterval)
 	defer ticker.Stop()
 	var lastScan time.Time
+	lastInvite, inviteRead := "", false
 
 	for {
 		due := map[string]bool{}
-		if time.Since(lastScan) >= opts.ScanInterval {
+		// Has another member added this node to a set since the last look?
+		invite, _, err := e.cfg.KV.Get(ctx, InviteKey(e.cfg.Self))
+		fail(err)
+		invited := err == nil && inviteRead && invite != lastInvite
+		if err == nil {
+			lastInvite, inviteRead = invite, true
+		}
+		if invited || time.Since(lastScan) >= opts.ScanInterval {
 			lastScan = time.Now()
 			found, err := e.discover(ctx)
 			fail(err)

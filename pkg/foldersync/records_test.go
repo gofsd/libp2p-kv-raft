@@ -130,6 +130,7 @@ func TestKeysRoundTripAndForeignKeysAreSkipped(t *testing.T) {
 		IndexKey("labels", p):                  {Kind: "index", Alias: "labels", PathHash: PathHash(p)},
 		AckKey("labels", p, "peerB"):           {Kind: "ack", Alias: "labels", PathHash: PathHash(p), PeerID: "peerB"},
 		JoinAckKey("labels", "peerN", "peerA"): {Kind: "joinack", Alias: "labels", Joiner: "peerN", PeerID: "peerA"},
+		InviteKey("peerA"):                     {Kind: "invite", PeerID: "peerA"},
 		SeqKey("labels"):                       {Kind: "seq", Alias: "labels"},
 		StatusKey("labels", "peerA"):           {Kind: "status", Alias: "labels", PeerID: "peerA"},
 	}

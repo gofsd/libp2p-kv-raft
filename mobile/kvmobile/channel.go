@@ -62,6 +62,13 @@ type channelWatch struct {
 var (
 	channelMu      sync.Mutex
 	channelWatches = map[string]channelWatch{}
+	// listenedRemote holds, for a channel ListenChannel accepted and whose
+	// first chunk has not arrived yet, the peer on the other end. It has a
+	// lock of its own on purpose: the pump reads and clears it, and
+	// stopChannelWatchLocked waits for the pump while holding channelMu --
+	// sharing that lock deadlocks every StopChannel.
+	listenedMu     sync.Mutex
+	listenedRemote = map[string]string{}
 )
 
 // OpenChannel opens a raw, persistent, bidirectional byte pipe from this
@@ -152,6 +159,12 @@ func ListenChannel(cb ChannelCallback) (string, error) {
 			continue
 		}
 
+		// Remembered for folder sync, which may take this channel over at
+		// its first chunk (see interceptFirstChunk in foldersync.go) and
+		// then needs to know who is on the other end.
+		listenedMu.Lock()
+		listenedRemote[id] = remote
+		listenedMu.Unlock()
 		startChannelWatch(id, cb)
 		out, err := json.Marshal(channelAcceptResult{ChannelID: id, RemotePeerID: remote})
 		if err != nil {
@@ -294,6 +307,12 @@ func stopChannelWatchLocked(channelID string) {
 func runChannelWatch(ctx context.Context, done chan struct{}, channelID string, cb ChannelCallback) {
 	defer close(done)
 
+	listenedMu.Lock()
+	remote, listened := listenedRemote[channelID]
+	delete(listenedRemote, channelID)
+	listenedMu.Unlock()
+	first := listened
+
 	for {
 		if ctx.Err() != nil {
 			return
@@ -319,6 +338,21 @@ func runChannelWatch(ctx context.Context, done chan struct{}, channelID string, 
 
 		switch status {
 		case shmclient.ChannelChunk:
+			if first {
+				first = false
+				// A channel that opens with folder sync's own purpose is
+				// served here in Go and never reaches cb: the app's accept
+				// loop sees a channel that delivered nothing, and goes back
+				// to listening. Anything else is the app's, as before.
+				if interceptFirstChunk(sess, channelID, remote, purpose, chunk) {
+					go func() {
+						channelMu.Lock()
+						delete(channelWatches, channelID)
+						channelMu.Unlock()
+					}()
+					return
+				}
+			}
 			callOnDataSafely(cb, shmevent.ChannelPurposeName(purpose), chunk)
 			// Loop again immediately (no wait) to drain any backlog
 			// quickly -- mirrors runExecuteWatch's identical shape.

@@ -38,6 +38,12 @@ const DefaultPollInterval = time.Second
 // changes in the replicated store.
 func SeqKey(alias string) string { return KeyPrefix + "seq/" + alias }
 
+// InviteKey is the one key per node that changes whenever another member
+// adds that node to a set. A node cannot watch the marker of a set it does
+// not yet know it is in, so this is how it finds out within a poll and not
+// at the next slow scan.
+func InviteKey(peerID string) string { return KeyPrefix + "invite/" + peerID }
+
 // SeqValue is what a writer puts under SeqKey: its own peer id and a counter
 // of its own. It is not a sequence number of the set -- two writers never
 // need to agree on it, so it can be set blindly in any transaction. All that

@@ -165,9 +165,13 @@ func (e *Engine) writeJoining(ctx context.Context, alias, peerID, label string, 
 	if err != nil {
 		return err
 	}
-	applied, err := e.txn(ctx, alias,
-		Op{Kind: OpIfAbsent, Key: FolderKey(alias, peerID)},
-		Op{Kind: OpSet, Key: FolderKey(alias, peerID), Value: string(raw)})
+	ops := []Op{{Kind: OpIfAbsent, Key: FolderKey(alias, peerID)},
+		{Kind: OpSet, Key: FolderKey(alias, peerID), Value: string(raw)}}
+	if peerID != e.cfg.Self {
+		// Tell the node it has been added: it is not watching this set yet.
+		ops = append(ops, Op{Kind: OpSet, Key: InviteKey(peerID), Value: e.seqOp(alias).Value})
+	}
+	applied, err := e.txn(ctx, alias, ops...)
 	if err != nil {
 		return err
 	}
@@ -601,8 +605,11 @@ func (e *Engine) passJoin(ctx context.Context, f *folder, v *view, own Folder, l
 			return err
 		}
 		rep.Changed = rep.Changed || applied
-		rep.Waiting["join"] = v.storing(e.cfg.Self)
-		if len(rep.Waiting["join"]) > 0 || !applied {
+		if waitFor := v.storing(e.cfg.Self); len(waitFor) > 0 {
+			rep.Waiting["join"] = waitFor
+			return nil
+		}
+		if !applied {
 			return nil
 		}
 		v.rawOwn = string(raw)

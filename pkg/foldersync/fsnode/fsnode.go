@@ -33,18 +33,25 @@ var syncPurpose = func() byte {
 // Node is one local node, as the engine sees it.
 type Node struct {
 	peerID string
-
-	mu   sync.Mutex // one IPC call at a time on the shared session
-	sess *shmclient.Session
+	// session yields the session to use for the next call. A desktop process
+	// has one for life; a phone's changes when its node is stopped and
+	// started again, so it is asked for every time.
+	session func() (*shmclient.Session, error)
 }
 
-// Open connects to the local node with this peer id.
+// Open connects to the local node with this peer id, through the registry.
 func Open(ctx context.Context, peerID string) (*Node, error) {
 	sess, err := shmclient.Open(ctx, peerID)
 	if err != nil {
 		return nil, err
 	}
-	return &Node{peerID: peerID, sess: sess}, nil
+	return &Node{peerID: peerID, session: func() (*shmclient.Session, error) { return sess, nil }}, nil
+}
+
+// Over is a Node for a process that already holds its node's session and may
+// replace it -- kvmobile, whose node is in the same process.
+func Over(peerID string, session func() (*shmclient.Session, error)) *Node {
+	return &Node{peerID: peerID, session: session}
 }
 
 // PeerID is this node's id.
@@ -52,9 +59,11 @@ func (n *Node) PeerID() string { return n.peerID }
 
 // Get reads key from this node's own store: no leader, no network.
 func (n *Node) Get(ctx context.Context, key string) (string, bool, error) {
-	n.mu.Lock()
-	v, err := n.sess.Get(ctx, key)
-	n.mu.Unlock()
+	sess, err := n.session()
+	if err != nil {
+		return "", false, err
+	}
+	v, err := sess.Get(ctx, key)
 	if err != nil {
 		// A key that does not exist is an answer. The store's sentence for
 		// it is what crosses the IPC; there is no typed error to match.
@@ -74,9 +83,11 @@ func (n *Node) Scan(ctx context.Context, prefix string) (map[string]string, erro
 	// Every key this package writes is ASCII, so the prefix followed by the
 	// highest byte bounds the range from above.
 	end := append([]byte(prefix), 0xff)
-	n.mu.Lock()
-	pairs, err := n.sess.ScanRange(ctx, []byte(prefix), end, 0, 0, shmclient.RangeOrderAsc)
-	n.mu.Unlock()
+	sess, err := n.session()
+	if err != nil {
+		return nil, err
+	}
+	pairs, err := sess.ScanRange(ctx, []byte(prefix), end, 0, 0, shmclient.RangeOrderAsc)
 	if err != nil {
 		return nil, err
 	}
@@ -115,9 +126,11 @@ func (n *Node) Txn(ctx context.Context, ops []foldersync.Op) (bool, error) {
 			}
 		}
 	}
-	n.mu.Lock()
-	err := n.sess.Txn(ctx, specs)
-	n.mu.Unlock()
+	sess, err := n.session()
+	if err != nil {
+		return false, err
+	}
+	err = sess.Txn(ctx, specs)
 	if errors.Is(err, shmclient.ErrCompareFailed) {
 		return false, nil
 	}
@@ -127,12 +140,17 @@ func (n *Node) Txn(ctx context.Context, ops []foldersync.Op) (bool, error) {
 	return true, nil
 }
 
-// conn is one channel. Each has a session of its own: a channel's data
-// rings belong to the session that opened or claimed it.
+// conn is one channel, held with the session that opened or claimed it: a
+// channel's data rings belong to that session and no other can reach them.
 type conn struct {
 	sess *shmclient.Session
 	id   string
 	once sync.Once
+
+	// first is a chunk somebody read before handing the channel over.
+	first        []byte
+	firstControl bool
+	hasFirst     bool
 }
 
 func (c *conn) Send(ctx context.Context, control bool, chunk []byte) error {
@@ -144,6 +162,10 @@ func (c *conn) Send(ctx context.Context, control bool, chunk []byte) error {
 }
 
 func (c *conn) Recv(ctx context.Context) (bool, []byte, error) {
+	if c.hasFirst {
+		c.hasFirst = false
+		return c.firstControl, c.first, nil
+	}
 	for {
 		chunk, purpose, status, err := c.sess.PollChannel(ctx, c.id)
 		if err != nil {
@@ -184,11 +206,27 @@ func (c *conn) Close() error {
 
 // Dial opens a sync channel to another node of the cluster.
 func (n *Node) Dial(ctx context.Context, peerID string) (foldersync.Conn, error) {
-	sess, id, err := shmclient.OpenChannel(ctx, n.peerID, peerID)
+	sess, err := n.session()
+	if err != nil {
+		return nil, err
+	}
+	id, err := sess.OpenChannel(ctx, peerID)
 	if err != nil {
 		return nil, err
 	}
 	return &conn{sess: sess, id: id}, nil
+}
+
+// IsSyncPurpose reports whether a chunk's purpose byte marks a sync
+// channel's control frame -- what an accept loop looks at on a channel's
+// first chunk to decide whether the channel is folder sync's.
+func IsSyncPurpose(purpose byte) bool { return purpose == syncPurpose }
+
+// AdoptAfterFirst wraps a claimed channel whose first chunk has already been
+// read, which is how an accept loop finds out whose channel it is. The chunk
+// is given back to the engine as the first thing it receives.
+func AdoptAfterFirst(sess *shmclient.Session, channelID string, purpose byte, chunk []byte) foldersync.Conn {
+	return &conn{sess: sess, id: channelID, first: chunk, firstControl: purpose == syncPurpose, hasFirst: true}
 }
 
 // Adopt wraps a channel that something else already claimed -- on Android,
