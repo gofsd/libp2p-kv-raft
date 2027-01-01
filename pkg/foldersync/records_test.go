@@ -126,11 +126,12 @@ func TestCommittedViewSurvivesARefusedProposal(t *testing.T) {
 func TestKeysRoundTripAndForeignKeysAreSkipped(t *testing.T) {
 	p, _ := NormalizePath("dir/file name.txt")
 	cases := map[string]ParsedKey{
-		FolderKey("labels", "peerA"): {Kind: "folder", Alias: "labels", PeerID: "peerA"},
-		IndexKey("labels", p):        {Kind: "index", Alias: "labels", PathHash: PathHash(p)},
-		AckKey("labels", p, "peerB"): {Kind: "ack", Alias: "labels", PathHash: PathHash(p), PeerID: "peerB"},
-		SeqKey("labels"):             {Kind: "seq", Alias: "labels"},
-		StatusKey("labels", "peerA"): {Kind: "status", Alias: "labels", PeerID: "peerA"},
+		FolderKey("labels", "peerA"):           {Kind: "folder", Alias: "labels", PeerID: "peerA"},
+		IndexKey("labels", p):                  {Kind: "index", Alias: "labels", PathHash: PathHash(p)},
+		AckKey("labels", p, "peerB"):           {Kind: "ack", Alias: "labels", PathHash: PathHash(p), PeerID: "peerB"},
+		JoinAckKey("labels", "peerN", "peerA"): {Kind: "joinack", Alias: "labels", Joiner: "peerN", PeerID: "peerA"},
+		SeqKey("labels"):                       {Kind: "seq", Alias: "labels"},
+		StatusKey("labels", "peerA"):           {Kind: "status", Alias: "labels", PeerID: "peerA"},
 	}
 	for key, want := range cases {
 		got, ok := ParseKey(key)

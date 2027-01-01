@@ -13,9 +13,9 @@ type Local struct {
 // store, and it is what tells "the set deleted a file I had" from "I have
 // never seen this file" -- the difference the first-meeting rule rests on.
 type Synced struct {
-	Rev     int64
-	SHA256  string
-	Deleted bool
+	Rev     int64  `json:"rev"`
+	SHA256  string `json:"sha256,omitempty"`
+	Deleted bool   `json:"deleted,omitempty"`
 }
 
 // Action is the one thing to do about one path.
@@ -45,6 +45,13 @@ const (
 	// ActWait: this node's own proposal for exactly this content is still
 	// collecting answers.
 	ActWait
+	// ActYield: another node's proposal for this path is still collecting
+	// answers, and this node has a change of its own. The change waits:
+	// writing over an open proposal would only make the two nodes take turns
+	// replacing each other's for ever. Once the proposal settles, the change
+	// is decided against whatever it settled as -- which, if both changed
+	// the file, is a conflict, with both versions kept.
+	ActYield
 	// ActRejected: this node's own proposal for exactly this content was
 	// refused. The file stays, unshared, until it changes, a person retries
 	// or the node that refused has more room.
@@ -55,6 +62,7 @@ var actionNames = map[Action]string{
 	ActNothing: "nothing", ActPublish: "publish", ActPublishDelete: "publish-delete",
 	ActFetch: "fetch", ActDeleteLocal: "delete-local", ActAdopt: "adopt",
 	ActConflict: "conflict", ActLocalOnly: "local-only", ActWait: "wait", ActRejected: "rejected",
+	ActYield: "yield",
 }
 
 func (a Action) String() string { return actionNames[a] }
@@ -89,6 +97,9 @@ func Decide(local *Local, synced *Synced, entry *Entry, self string, mode Mode) 
 		if !mode.Publishes() {
 			return ActLocalOnly
 		}
+		if entry != nil && entry.By != self && entry.State == EntryProposed {
+			return ActYield
+		}
 		if entry != nil && entry.By == self && !entry.Deleted && local != nil && entry.SHA256 == local.SHA256 {
 			switch entry.State {
 			case EntryProposed:
@@ -111,6 +122,9 @@ func Decide(local *Local, synced *Synced, entry *Entry, self string, mode Mode) 
 		if !mode.Publishes() {
 			return ActLocalOnly
 		}
+		if entry != nil && entry.By != self && entry.State == EntryProposed {
+			return ActYield
+		}
 		return ActPublishDelete
 	}
 
@@ -123,6 +137,9 @@ func Decide(local *Local, synced *Synced, entry *Entry, self string, mode Mode) 
 	if mode == ModeSend {
 		switch {
 		case local == nil && synced != nil && !synced.Deleted:
+			if entry.By != self && entry.State == EntryProposed {
+				return ActYield
+			}
 			return ActPublishDelete // it deleted a file it had published
 		case local == nil:
 			return ActNothing

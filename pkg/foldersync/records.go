@@ -189,6 +189,17 @@ func AckKey(alias, normalisedPath, peerID string) string {
 	return AckPrefix(alias, normalisedPath) + peerID
 }
 
+// JoinAckPrefix is the prefix under which the set's nodes answer whether they
+// have room for what joiner would bring.
+func JoinAckPrefix(alias, joiner string) string {
+	return KeyPrefix + "joinack/" + alias + "/" + joiner + "/"
+}
+
+// JoinAckKey is where peerID answers joiner's join.
+func JoinAckKey(alias, joiner, peerID string) string {
+	return JoinAckPrefix(alias, joiner) + peerID
+}
+
 // StatusKey is where peerID publishes the state of its folder in alias.
 func StatusKey(alias, peerID string) string {
 	return KeyPrefix + "status/" + alias + "/" + peerID
@@ -196,10 +207,11 @@ func StatusKey(alias, peerID string) string {
 
 // ParsedKey is what a key under KeyPrefix names.
 type ParsedKey struct {
-	Kind     string // "folder", "index", "ack", "status" or "seq"
+	Kind     string // "folder", "index", "ack", "joinack", "status" or "seq"
 	Alias    string
 	PathHash string // index and ack
-	PeerID   string // folder, ack and status
+	PeerID   string // folder, ack, joinack and status
+	Joiner   string // joinack: the node whose join is being answered
 }
 
 // ParseKey takes apart a key a prefix watch delivered. ok is false for a key
@@ -222,6 +234,8 @@ func ParseKey(key string) (parsed ParsedKey, ok bool) {
 		return ParsedKey{Kind: "index", Alias: parts[1], PathHash: parts[2]}, true
 	case len(parts) == 4 && parts[0] == "ack":
 		return ParsedKey{Kind: "ack", Alias: parts[1], PathHash: parts[2], PeerID: parts[3]}, true
+	case len(parts) == 4 && parts[0] == "joinack":
+		return ParsedKey{Kind: "joinack", Alias: parts[1], Joiner: parts[2], PeerID: parts[3]}, true
 	case len(parts) == 2 && parts[0] == "seq":
 		return ParsedKey{Kind: "seq", Alias: parts[1]}, true
 	case len(parts) == 3 && parts[0] == "status":

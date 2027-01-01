@@ -74,6 +74,10 @@ func TestDecideNamedRows(t *testing.T) {
 		{"someone else's new file is only proposed", nil, nil, pending(EntryProposed, 1, digA, other, nil), ModeBoth, ActNothing},
 		{"someone else's new file was refused", nil, nil, pending(EntryRejected, 1, digA, other, nil), ModeBoth, ActNothing},
 		{"someone else's larger version is only proposed", A, syncedA, pending(EntryProposed, 2, digB, other, prevA), ModeBoth, ActNothing},
+		{"my edit while someone else's proposal is open", B, syncedA, pending(EntryProposed, 2, "c"+digA[1:], other, prevA), ModeBoth, ActYield},
+		{"my delete while someone else's proposal is open", nil, syncedA, pending(EntryProposed, 2, digB, other, prevA), ModeBoth, ActYield},
+		{"my new file where someone else is proposing one", A, nil, pending(EntryProposed, 1, digB, other, nil), ModeBoth, ActYield},
+		{"my edit after someone else's proposal was refused", B, syncedA, pending(EntryRejected, 2, "c"+digA[1:], other, prevA), ModeBoth, ActPublish},
 		{"someone else's proposal, and I never had the file", nil, nil, pending(EntryProposed, 2, digB, other, prevA), ModeBoth, ActFetch}, // fetches rev 1, the committed one
 
 		// Receive-only: the set's changes come in, mine stay here.
@@ -175,6 +179,14 @@ func TestDecideNeverBreaksTheRules(t *testing.T) {
 					}
 					if act == ActLocalOnly && mode != ModeReceive {
 						t.Errorf("local-only outside a receive-only folder: %s", where)
+					}
+					// Yielding is only ever to somebody else's open proposal, and only with a change in hand.
+					if act == ActYield && (entry == nil || entry.By == me || entry.State != EntryProposed || mode == ModeReceive) {
+						t.Errorf("yields to nothing: %s", where)
+					}
+					// Nobody writes over an open proposal that is not theirs.
+					if entry != nil && entry.State == EntryProposed && entry.By != me && (act == ActPublish || act == ActPublishDelete) {
+						t.Errorf("writes over another node's open proposal: %s", where)
 					}
 					// Waiting and rejected are only ever about this node's own proposal of these bytes.
 					if act == ActWait || act == ActRejected {
