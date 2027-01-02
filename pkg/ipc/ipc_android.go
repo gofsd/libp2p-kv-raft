@@ -153,9 +153,15 @@ func Call(ctx context.Context, peerID string, m shmevent.Msg, priv shmevent.Priv
 
 // readAll reads r until EOF -- a capnp message has no fixed size (unlike
 // the ipcproto.Request/Response this transport used to carry).
+//
+// One io.EOF is not yet the end. shmring's reader looks at how much was
+// written first and at whether the ring is closed second, so a writer that
+// writes and closes between those two looks is reported as closed and empty.
+// Nothing is written after the close, so reading once more settles it.
 func readAll(ctx context.Context, r *shmring.Reader) ([]byte, error) {
 	var out []byte
 	chunk := make([]byte, 4096)
+	closed := false
 	for {
 		n, err := r.ReadContext(ctx, chunk)
 		if n > 0 {
@@ -163,7 +169,11 @@ func readAll(ctx context.Context, r *shmring.Reader) ([]byte, error) {
 		}
 		if err != nil {
 			if err == io.EOF {
-				return out, nil
+				if closed {
+					return out, nil
+				}
+				closed = true
+				continue
 			}
 			return out, err
 		}
