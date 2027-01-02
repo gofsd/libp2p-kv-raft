@@ -1745,6 +1745,20 @@ func (n *Node) handleShmEvent(ctx context.Context, m shmevent.Msg, crc uint32, s
 		// same kind-scoping this case would otherwise need to repeat, so
 		// there's nothing further to check here; a cluster member or a
 		// "remote"-group grantee needs no additional per-kind restriction.
+		if limit := grp.Limit(); limit > 0 {
+			page, more, err := n.store.ScanRangePage(start, end, int(min(limit, maxListRangePairs)), maxListRangeBytes, grp.Descending())
+			if err != nil {
+				return errorMsg(m.Id(), err)
+			}
+			pairs := make([]shmevent.RangePair, len(page))
+			for i, kv := range page {
+				pairs[i] = shmevent.RangePair{Key: kv.Key, Value: kv.Value}
+			}
+			if err := shmevent.SetListRangePairs(grp, pairs, more); err != nil {
+				return errorMsg(m.Id(), err)
+			}
+			return m
+		}
 		matches, err := n.store.ScanRange(start, end, 1)
 		if err != nil {
 			return errorMsg(m.Id(), err)
@@ -2846,6 +2860,16 @@ func (n *Node) dialAndSubmitPublicAccess(ctx context.Context, targetAddr, note s
 	return instanceID, nil
 }
 
+// maxListRangePairs/maxListRangeBytes cap one batched listRange page whatever
+// limit its request names, so that no caller -- including a stranger reading
+// back its own command log, see isCommandLogCarveOut -- can make this node
+// build an arbitrarily large answer. The byte cap is checked between pairs
+// (see store.ScanRangePage), so a page can exceed it by its last one.
+const (
+	maxListRangePairs = 1024
+	maxListRangeBytes = 256 << 10
+)
+
 // dialAndQueryCommandLog is EventDialQueryCommandLog's local-only handler:
 // the direct-dial counterpart of LatestCommandLog/QueryCommandLog's local
 // ListRange loop, reading back targetAddr's own
@@ -2859,7 +2883,7 @@ func (n *Node) dialAndSubmitPublicAccess(ctx context.Context, targetAddr, note s
 //
 // Connects once, then opens one ClientProtocolID stream per page -- there
 // is no persistent session the way pkg/shmclient.Session's local IPC has,
-// so each EventListRange round trip is its own stream, mirroring the
+// so each listRange page is its own stream, mirroring the
 // per-call dial pkg/shmclient.Session.ListRange's remote counterpart would
 // need if it existed.
 func (n *Node) dialAndQueryCommandLog(ctx context.Context, targetAddr, instanceID string, since, until time.Time, limit int) ([]logrecord.Record, error) {
@@ -2877,7 +2901,11 @@ func (n *Node) dialAndQueryCommandLog(ctx context.Context, targetAddr, instanceI
 	lo, hi := logrecord.ScanBounds(shmevent.CommandExecLogKind, instanceID, since, until)
 	var records []logrecord.Record
 	for limit <= 0 || len(records) < limit {
-		queryMsg, err := shmevent.NewListRange(lo, hi)
+		want := uint32(maxListRangePairs)
+		if limit > 0 {
+			want = uint32(min(limit-len(records), maxListRangePairs))
+		}
+		queryMsg, err := shmevent.NewListRangePage(lo, hi, want, false)
 		if err != nil {
 			return nil, fmt.Errorf("dial_query_command_log: build query: %w", err)
 		}
@@ -2913,24 +2941,22 @@ func (n *Node) dialAndQueryCommandLog(ctx context.Context, targetAddr, instanceI
 			errMsg, _ := resp.Error().Message_()
 			return nil, fmt.Errorf("dial_query_command_log rejected by %s: %s", info.ID, errMsg)
 		}
-		respGrp := resp.ListRange()
-		key, err := respGrp.Key()
+		// An older target answers one pair per page; the loop is the same.
+		pairs, more, _, err := shmevent.ListRangeAnswer(resp.ListRange())
 		if err != nil {
-			return nil, fmt.Errorf("dial_query_command_log: response key: %w", err)
+			return nil, fmt.Errorf("dial_query_command_log: response: %w", err)
 		}
-		if len(key) == 0 {
+		for _, p := range pairs {
+			rec, err := logrecord.Decode(p.Value)
+			if err != nil {
+				return nil, fmt.Errorf("dial_query_command_log: decode record: %w", err)
+			}
+			records = append(records, rec)
+		}
+		if !more || len(pairs) == 0 {
 			break
 		}
-		value, err := respGrp.Value()
-		if err != nil {
-			return nil, fmt.Errorf("dial_query_command_log: response value: %w", err)
-		}
-		rec, err := logrecord.Decode(value)
-		if err != nil {
-			return nil, fmt.Errorf("dial_query_command_log: decode record: %w", err)
-		}
-		records = append(records, rec)
-		lo = append(append([]byte{}, key...), 0x00)
+		lo = append(append([]byte{}, pairs[len(pairs)-1].Key...), 0x00)
 	}
 	return records, nil
 }

@@ -48,12 +48,25 @@
 # those ~17 logical operations is now its own top-level variant the same
 # way as everything else.
 #
+# # Adding a field to an existing variant
+#
+# Allowed, and ignored by a node that doesn't know it -- crc32/signature are
+# checked over the message as received, unknown fields included. That holds
+# only for builds from 2027-01 on. An older Go node accepts a new field only
+# while it fits the Event struct's existing size (32 data bytes, 6 pointers);
+# one that grows the struct fails there as a crc32 mismatch, and an older
+# web-app build rejects any new field at all. So: keep new fields inside that
+# size while older nodes matter, never have a node set one on a response
+# whose request didn't ask for it, and design each so that its absence is
+# recognizable (see listRange's pairs). api/shmevent_wire_fixture.json's
+# future_cases pins this for both languages.
+#
 # Before adding a new variant: every raft node in the mesh -- including
 # long-lived bootstrap nodes and Android devices nobody force-upgrades --
 # has to agree on what it means, forever, and it needs a hand-duplicated
 # dispatch/wrapper added across pkg/daemon and pkg/kvctl/mobile/kvmobile
-# (and, once ported, web-app/src/shmevent -- a hand-maintained mirror,
-# not generated). If what's being added is a new *task* -- typed inputs,
+# (and web-app/src/shmevent, whose types are generated from this file but
+# whose mapping onto them is written by hand). If what's being added is a new *task* -- typed inputs,
 # ACL, durable request/response logging, a low-latency "ready" poke --
 # register it as a Command through pkg/kvctl/dispatch.go's
 # SubmitCommand/Group-Command catalog instead (see that file's doc
@@ -76,6 +89,12 @@ struct TxnOp {
   op @0 :UInt8;
   key @1 :Data;
   value @2 :Data;
+}
+
+# One stored pair of listRange's batched answer.
+struct KeyValue {
+  key @0 :Data;
+  value @1 :Data;
 }
 
 struct Event {
@@ -165,12 +184,16 @@ struct Event {
       value @24 :Data;
     }
 
-    # Bounded key-range scan, answered directly by whichever node receives it (no leader forwarding). Request sets start/end; response fills key/value (empty if nothing left in range).
+    # Bounded key-range scan, answered directly by whichever node receives it (no leader forwarding). Request sets start/end (both inclusive). With limit 0 the response fills key/value with the first pair only (empty if nothing left in range). With limit > 0 it fills pairs instead, up to limit of them and possibly fewer (the node caps a page's size), last key first if descending is set; more says whether the range holds further pairs past the last one returned. A node predating limit ignores it and answers with key/value, so pairs being absent (not merely empty) is how a caller recognizes one -- and how it knows descending was ignored too.
     listRange :group {
       start @25 :Data;
       end @26 :Data;
       key @27 :Data;
       value @28 :Data;
+      limit @119 :UInt32;
+      descending @120 :Bool;
+      more @121 :Bool;
+      pairs @122 :List(KeyValue);
     }
 
     # pkg/logrecord append -- key must start with the reserved log-key prefix. CommandRequestLogKind keys additionally run the command/log carve-out ACL.

@@ -366,17 +366,13 @@ func targetPeerIDForCommand(commandID string) string {
 // ListCommandRequests per command myself." Backed by the dedicated
 // per-peer index SubmitCommand writes at dispatch time (see
 // commandExecIndexKind/appendCommandExecIndex), so this costs one prefix
-// scan over peerID's own dispatch history, not O(commands) -- plus one
+// scan of peerID's own dispatch history, not O(commands) -- plus one
 // GetCommand lookup per requester-role entry to resolve TargetPeerID
 // (see targetPeerIDForCommand), since the index itself doesn't carry it.
 //
-// There is no reverse-scan primitive anywhere in this stack
-// (pkg/store.ScanRange is `ORDER BY key ASC` only, and
-// pkg/shmevent.EventListRange/shmclient.Session.ListRange inherit that),
-// so "most recent" still costs walking peerID's whole index ascending
-// and keeping a sliding window of the last maxExecutionsByPeer entries
-// seen -- bounded by this one peer's own dispatch count, not a cheap
-// tail read.
+// Reads the index from its end, so it costs the entries returned rather than
+// peerID's whole dispatch history -- except against a node too old to scan
+// backwards, where ScanRange walks the lot.
 func ListExecutionsByPeer(peerID string) (string, error) {
 	if peerID == "" {
 		return "", fmt.Errorf("kvmobile: ListExecutionsByPeer: peerID must not be empty")
@@ -390,16 +386,13 @@ func ListExecutionsByPeer(peerID string) (string, error) {
 	defer cancel()
 	lo, hi := kindPrefixBounds(commandExecIndexKind(peerID))
 
-	var window []CommandExecution
-	for {
-		key, value, ok, err := sess.ListRange(ctx, lo, hi)
-		if err != nil {
-			return "", fmt.Errorf("kvmobile: list executions by peer: %w", err)
-		}
-		if !ok {
-			break
-		}
-		rec, err := logrecord.Decode(value)
+	pairs, err := sess.ScanRange(ctx, lo, hi, maxExecutionsByPeer, 0, shmclient.RangeOrderDesc)
+	if err != nil {
+		return "", fmt.Errorf("kvmobile: list executions by peer: %w", err)
+	}
+	executions := make([]CommandExecution, 0, len(pairs))
+	for _, p := range pairs {
+		rec, err := logrecord.Decode(p.Value)
 		if err != nil {
 			return "", fmt.Errorf("kvmobile: list executions by peer: decode: %w", err)
 		}
@@ -419,21 +412,10 @@ func ListExecutionsByPeer(peerID string) (string, error) {
 			exec.TargetPeerID = targetPeerIDForCommand(commandID)
 		}
 
-		window = append(window, exec)
-		if len(window) > maxExecutionsByPeer {
-			window = window[1:]
-		}
-		lo = append(append([]byte{}, key...), 0x00)
+		executions = append(executions, exec)
 	}
 
-	for i, j := 0, len(window)-1; i < j; i, j = i+1, j-1 {
-		window[i], window[j] = window[j], window[i]
-	}
-	if window == nil {
-		window = []CommandExecution{}
-	}
-
-	out, err := json.Marshal(window)
+	out, err := json.Marshal(executions)
 	if err != nil {
 		return "", fmt.Errorf("kvmobile: encode executions: %w", err)
 	}
@@ -522,12 +504,8 @@ func QueryCommandLog(instanceID, since, until, limit string) (string, error) {
 // nothing here that could ever exceed it -- no separate truncation needed
 // on the read side.
 //
-// Like ListExecutionsByPeer, there is no reverse-scan primitive in this
-// stack, so "latest" costs a full walk of instanceID's own log range
-// (bounded to just that one instance, not the whole cmdlog kind) rather
-// than a cheap tail read -- callers that already track the last
-// timestamp they saw (e.g. WatchCommandLog) should keep using
-// QueryCommandLog's since parameter instead of polling this repeatedly.
+// Read from the tail, so it costs one round trip however long instanceID's
+// log is (against a node built before descending scans, a full walk of it).
 func LatestCommandLog(instanceID string) (string, error) {
 	if instanceID == "" {
 		return "", fmt.Errorf("kvmobile: LatestCommandLog: instanceID must not be empty")
@@ -541,26 +519,16 @@ func LatestCommandLog(instanceID string) (string, error) {
 	defer cancel()
 	lo, hi := logrecord.ScanBounds(logCommandExecKind, instanceID, time.Unix(0, 0), time.Now())
 
-	var latest logrecord.Record
-	found := false
-	for {
-		key, value, ok, err := sess.ListRange(ctx, lo, hi)
-		if err != nil {
-			return "", fmt.Errorf("kvmobile: latest command log: %w", err)
-		}
-		if !ok {
-			break
-		}
-		rec, err := logrecord.Decode(value)
-		if err != nil {
-			return "", fmt.Errorf("kvmobile: latest command log: decode: %w", err)
-		}
-		latest = rec
-		found = true
-		lo = append(append([]byte{}, key...), 0x00)
+	pairs, err := sess.ScanRange(ctx, lo, hi, 1, 0, shmclient.RangeOrderDesc)
+	if err != nil {
+		return "", fmt.Errorf("kvmobile: latest command log: %w", err)
 	}
-	if !found {
+	if len(pairs) == 0 {
 		return "", fmt.Errorf("kvmobile: no command log entries for instance %s", instanceID)
+	}
+	latest, err := logrecord.Decode(pairs[0].Value)
+	if err != nil {
+		return "", fmt.Errorf("kvmobile: latest command log: decode: %w", err)
 	}
 
 	out, err := json.Marshal(latest)

@@ -376,6 +376,27 @@ func (e Event) ToMsg() (shmevent.Msg, error) {
 				return shmevent.Msg{}, fmt.Errorf("e2edata: list_range.value: %w", err)
 			}
 		}
+		if v, ok := e.Fields["limit"]; ok {
+			n, err := strconv.ParseUint(v, 10, 32)
+			if err != nil {
+				return shmevent.Msg{}, fmt.Errorf("e2edata: list_range.limit: %w", err)
+			}
+			grp.SetLimit(uint32(n))
+		}
+		if v, ok := e.Fields["descending"]; ok {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return shmevent.Msg{}, fmt.Errorf("e2edata: list_range.descending: %w", err)
+			}
+			grp.SetDescending(b)
+		}
+		if v, ok := e.Fields["more"]; ok {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return shmevent.Msg{}, fmt.Errorf("e2edata: list_range.more: %w", err)
+			}
+			grp.SetMore(b)
+		}
 		return m, nil
 	case "log_append":
 		m.SetLogAppend()
@@ -1298,6 +1319,18 @@ func EventFromMsg(m shmevent.Msg) (Event, error) {
 				fields["value"] = valueToJSON(v)
 			}
 		}
+		if v := grp.Limit(); v != 0 {
+			fields["limit"] = strconv.FormatUint(uint64(v), 10)
+		}
+		if grp.Descending() {
+			fields["descending"] = "true"
+		}
+		if grp.More() {
+			fields["more"] = "true"
+		}
+		// pairs is a list -- omitted, like txn's ops and
+		// dial_query_command_log's records. A caller of this generic shape
+		// that wants to see pairs leaves limit unset and reads key/value.
 		return Event{Op: "list_range", ID: id, Fields: fields}, nil
 	case shmevent.Event_Which_logAppend:
 		grp := m.LogAppend()

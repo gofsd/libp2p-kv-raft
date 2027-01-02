@@ -1,9 +1,11 @@
 package shmclient
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/gofsd/libp2p-kv-raft/pkg/shmevent"
@@ -135,10 +137,8 @@ func (s *Session) Get(ctx context.Context, key string) (string, error) {
 
 // ListRange returns the first stored key/value pair with start <= key <=
 // end (both inclusive), or ok=false if none remain in that range -- see
-// listRange's doc comment in api/shmevent.capnp. A caller wanting every
-// match calls this in a loop, each time narrowing start to just past the
-// previously returned key (e.g. append a 0x00 byte to it), the same "loop
-// rather than a bulk response" shape PollExecute already uses.
+// listRange's doc comment in api/shmevent.capnp. A caller wanting more than
+// one match should use ScanRange, which reads many per round trip.
 func (s *Session) ListRange(ctx context.Context, start, end []byte) (key, value []byte, ok bool, err error) {
 	m, err := shmevent.NewListRange(start, end)
 	if err != nil {
@@ -164,6 +164,35 @@ func (s *Session) ListRange(ctx context.Context, start, end []byte) (key, value 
 		return nil, nil, false, fmt.Errorf("shmclient: list_range: %w", err)
 	}
 	return key, value, true, nil
+}
+
+// rangePageSize is how many pairs ScanRange asks for per round trip. The node
+// applies its own cap in bytes, so this only bounds pages of small pairs.
+const rangePageSize = 256
+
+// ListRangePage returns up to limit pairs with start <= key <= end in one
+// round trip, last key first if descending, and whether more remain past
+// them. It may return fewer than limit while more remain. batched is false if
+// the node is too old to have understood limit/descending -- see
+// shmevent.ListRangeAnswer for what pairs and more mean then. Most callers
+// want ScanRange; this is for one that decides where the next page starts.
+func (s *Session) ListRangePage(ctx context.Context, start, end []byte, limit int, descending bool) (pairs []RangePair, more, batched bool, err error) {
+	m, err := shmevent.NewListRangePage(start, end, uint32(limit), descending)
+	if err != nil {
+		return nil, false, false, fmt.Errorf("shmclient: list_range: %w", err)
+	}
+	resp, err := s.call(ctx, m)
+	if err != nil {
+		return nil, false, false, fmt.Errorf("shmclient: list_range: %w", err)
+	}
+	if err := respErr("list_range", resp); err != nil {
+		return nil, false, false, err
+	}
+	pairs, more, batched, err = shmevent.ListRangeAnswer(resp.ListRange())
+	if err != nil {
+		return nil, false, false, fmt.Errorf("shmclient: list_range: %w", err)
+	}
+	return pairs, more, batched, nil
 }
 
 // Set is a one-shot convenience wrapper around Open+Session.Set, for a
@@ -215,11 +244,9 @@ func Get(ctx context.Context, peerID, key string) (string, error) {
 	return s.Get(ctx, key)
 }
 
-// RangePair is one key/value pair returned by [Session.ScanRange].
-type RangePair struct {
-	Key   []byte
-	Value []byte
-}
+// RangePair is one key/value pair returned by [Session.ScanRange] and
+// [Session.ListRangePage].
+type RangePair = shmevent.RangePair
 
 // The two orders [Session.ScanRange] accepts. An empty order means
 // [RangeOrderAsc], the order the underlying primitive produces natively.
@@ -241,19 +268,10 @@ const (
 // returns the second and third pairs counting back from the end of the
 // range, not the second and third from its start.
 //
-// Ascending is what the wire primitive does natively, so this stops as soon
-// as it holds skip+limit pairs and never reads the rest of the range.
-// Descending cannot: listRange answers with the *first* pair at or after a
-// lower bound and has no reverse form, so the last pair in a range is only
-// findable by walking to it. A descending scan therefore costs a round trip
-// per pair in the whole range even when limit is 1, and the cheap
-// alternative -- a `descending` field on listRange's request, letting the
-// store's own ORDER BY do it -- is deliberately not taken here: it would
-// commit every daemon and the hand-mirrored Rust client (web-app) to a new
-// wire field permanently, and an older daemon receiving it would silently
-// answer ascending, which is worse than being slow. Revisit that only if a
-// descending scan over a genuinely large range ever becomes a real
-// workload; the ranges this serves today are bounded by construction.
+// The range is read a page at a time (see [Session.ListRangePage]), in the
+// order asked for, stopping once skip+limit pairs are in hand. A node that
+// predates paging answers one pair per call and only ever ascending; a
+// descending scan of one has to walk the whole range to find its end.
 func (s *Session) ScanRange(ctx context.Context, start, end []byte, limit, skip int, order string) ([]RangePair, error) {
 	if limit < 0 {
 		return nil, fmt.Errorf("shmclient: scan range: invalid limit %d: must be 0 (unlimited) or positive", limit)
@@ -270,37 +288,9 @@ func (s *Session) ScanRange(ctx context.Context, start, end []byte, limit, skip 
 		return nil, fmt.Errorf("shmclient: scan range: invalid order %q: must be %q or %q", order, RangeOrderAsc, RangeOrderDesc)
 	}
 
-	// Only meaningful ascending -- see the doc comment. 0 means "read the
-	// whole range", which unlimited and descending both need.
-	var enough int
-	if !descending && limit > 0 {
-		enough = skip + limit
-	}
-
-	var pairs []RangePair
-	lo := start
-	for {
-		key, value, ok, err := s.ListRange(ctx, lo, end)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			break
-		}
-		pairs = append(pairs, RangePair{Key: key, Value: value})
-		if enough > 0 && len(pairs) >= enough {
-			break
-		}
-		// Just past the key just returned, so the next call answers with the
-		// following one -- a 0x00 suffix is the smallest key greater than
-		// this one under the byte-wise comparison the store scans with.
-		lo = append(append([]byte{}, key...), 0x00)
-	}
-
-	if descending {
-		for i, j := 0, len(pairs)-1; i < j; i, j = i+1, j-1 {
-			pairs[i], pairs[j] = pairs[j], pairs[i]
-		}
+	pairs, err := s.collectRange(ctx, start, end, limit, skip, descending)
+	if err != nil {
+		return nil, err
 	}
 	if skip >= len(pairs) {
 		return nil, nil
@@ -310,6 +300,55 @@ func (s *Session) ScanRange(ctx context.Context, start, end []byte, limit, skip 
 		pairs = pairs[:limit]
 	}
 	return pairs, nil
+}
+
+// collectRange is ScanRange's walk: every pair in [start, end] in the order
+// asked for, or the first skip+limit of them if limit is set.
+func (s *Session) collectRange(ctx context.Context, start, end []byte, limit, skip int, descending bool) ([]RangePair, error) {
+	enough := 0 // 0 means the whole range
+	if limit > 0 {
+		enough = skip + limit
+	}
+
+	var pairs []RangePair
+	lo, hi := start, end
+	for {
+		want := rangePageSize
+		if enough > 0 {
+			want = min(want, enough-len(pairs))
+		}
+		if descending && len(pairs) > 0 {
+			want++ // for the pair this page repeats, dropped below
+		}
+		page, more, batched, err := s.ListRangePage(ctx, lo, hi, want, descending)
+		if err != nil {
+			return nil, err
+		}
+		if descending && !batched {
+			// An older node, which ignored descending as well: read the range
+			// forwards and turn it round.
+			all, err := s.collectRange(ctx, start, end, 0, 0, false)
+			slices.Reverse(all)
+			return all, err
+		}
+		if descending && len(pairs) > 0 && len(page) > 0 && bytes.Equal(page[0].Key, hi) {
+			page = page[1:]
+		}
+		pairs = append(pairs, page...)
+		if !more || len(page) == 0 || (enough > 0 && len(pairs) >= enough) {
+			return pairs, nil
+		}
+		last := pairs[len(pairs)-1].Key
+		if descending {
+			// Both bounds are inclusive and a key has no largest predecessor to
+			// name, so the next page starts by repeating this one.
+			hi = last
+		} else {
+			// A 0x00 suffix is the smallest key greater than this one under the
+			// byte-wise comparison the store scans with.
+			lo = append(append([]byte{}, last...), 0x00)
+		}
+	}
 }
 
 // ListRange is the one-shot convenience wrapper around

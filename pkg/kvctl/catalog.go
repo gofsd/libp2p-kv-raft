@@ -91,15 +91,12 @@ type revisionHistory struct {
 func scanRevisions(ctx context.Context, sess *shmclient.Session, kind, unitID string) (revisionHistory, error) {
 	lo, hi := logrecord.ScanBounds(kind, unitID, time.Unix(0, 0), time.Now())
 	var h revisionHistory
-	for {
-		key, value, ok, err := sess.ListRange(ctx, lo, hi)
-		if err != nil {
-			return revisionHistory{}, err
-		}
-		if !ok {
-			return h, nil
-		}
-		rec, err := logrecord.Decode(value)
+	pairs, err := sess.ScanRange(ctx, lo, hi, 0, 0, shmclient.RangeOrderAsc)
+	if err != nil {
+		return revisionHistory{}, err
+	}
+	for _, p := range pairs {
+		rec, err := logrecord.Decode(p.Value)
 		if err != nil {
 			return revisionHistory{}, err
 		}
@@ -109,8 +106,8 @@ func scanRevisions(ctx context.Context, sess *shmclient.Session, kind, unitID st
 		}
 		h.latest = rec
 		h.found = true
-		lo = append(append([]byte{}, key...), 0x00)
 	}
+	return h, nil
 }
 
 // kindPrefixBounds returns the [lo, hi] key range covering every record
@@ -128,6 +125,11 @@ func kindPrefixBounds(kind string) (lo, hi []byte) {
 	return lo, hi
 }
 
+// unitIDPageSize is listUnitIDs' page: large enough to cover many units per
+// round trip when each has few records, small enough not to read hundreds of
+// one unit's revisions that the skip to the next unit would have avoided.
+const unitIDPageSize = 64
+
 // listUnitIDs enumerates every distinct unitID that has ever logged a
 // record of kind (see logrecord.KindPrefix), in ascending key order --
 // multiple revisions of the same unitID are deduplicated, keeping
@@ -138,31 +140,34 @@ func listUnitIDs(ctx context.Context, sess *shmclient.Session, kind string) ([]s
 	seen := map[string]bool{}
 	var ids []string
 	for {
-		key, _, ok, err := sess.ListRange(ctx, lo, hi)
+		page, more, _, err := sess.ListRangePage(ctx, lo, hi, unitIDPageSize, false)
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
+		for _, p := range page {
+			_, unitID, _, err := logrecord.ParseKey(p.Key)
+			if err != nil {
+				return nil, err
+			}
+			if !seen[unitID] {
+				seen[unitID] = true
+				ids = append(ids, unitID)
+			}
+		}
+		if !more || len(page) == 0 {
 			return ids, nil
 		}
-		_, unitID, _, err := logrecord.ParseKey(key)
-		if err != nil {
-			return nil, err
-		}
-		if !seen[unitID] {
-			seen[unitID] = true
-			ids = append(ids, unitID)
-		}
-		// Skip the rest of this unit's revisions rather than stepping through them one round trip
-		// at a time: this function wants distinct unitIDs, and every further record of this one
-		// would be deduplicated away by the map above after being paid for in full. See
+		// Skip the rest of the last unit's revisions rather than paging through them: this
+		// function wants distinct unitIDs, and every further record of that one would be
+		// deduplicated away by the map above after being paid for in full. See
 		// logrecord.AfterUnit for why the skip cannot run past a neighbouring unit, and for the
 		// measurement that made it worth doing.
-		if next := logrecord.AfterUnit(key); next != nil {
+		last := page[len(page)-1].Key
+		if next := logrecord.AfterUnit(last); next != nil {
 			lo = next
 			continue
 		}
-		lo = append(append([]byte{}, key...), 0x00)
+		lo = append(append([]byte{}, last...), 0x00)
 	}
 }
 
@@ -281,24 +286,21 @@ func ListGroups() ([]Group, error) {
 	}
 	lo, hi := shmevent.GroupKeyBounds()
 	var groups []Group
-	for {
-		key, value, ok, err := sess.ListRange(ctx, lo, hi)
-		if err != nil {
-			return nil, fmt.Errorf("kvctl: list groups: %w", err)
-		}
-		if !ok {
-			return groups, nil
-		}
-		if len(key) < systemKeyIDOffset {
-			return nil, fmt.Errorf("kvctl: malformed group key %x", key)
-		}
-		name, public, err := shmevent.DecodeGroupPayload(value)
-		if err != nil {
-			return nil, fmt.Errorf("kvctl: decode group %x: %w", key, err)
-		}
-		groups = append(groups, Group{ID: string(key[systemKeyIDOffset:]), Name: name, Public: public})
-		lo = append(append([]byte{}, key...), 0x00)
+	pairs, err := sess.ScanRange(ctx, lo, hi, 0, 0, shmclient.RangeOrderAsc)
+	if err != nil {
+		return nil, fmt.Errorf("kvctl: list groups: %w", err)
 	}
+	for _, p := range pairs {
+		if len(p.Key) < systemKeyIDOffset {
+			return nil, fmt.Errorf("kvctl: malformed group key %x", p.Key)
+		}
+		name, public, err := shmevent.DecodeGroupPayload(p.Value)
+		if err != nil {
+			return nil, fmt.Errorf("kvctl: decode group %x: %w", p.Key, err)
+		}
+		groups = append(groups, Group{ID: string(p.Key[systemKeyIDOffset:]), Name: name, Public: public})
+	}
+	return groups, nil
 }
 
 // Command is a single submittable/executable operation: PeerID is where
@@ -416,25 +418,22 @@ func ListCommands() ([]Command, error) {
 	}
 	lo, hi := shmevent.CommandKeyBounds()
 	var commands []Command
-	for {
-		key, value, ok, err := sess.ListRange(ctx, lo, hi)
-		if err != nil {
-			return nil, fmt.Errorf("kvctl: list commands: %w", err)
+	pairs, err := sess.ScanRange(ctx, lo, hi, 0, 0, shmclient.RangeOrderAsc)
+	if err != nil {
+		return nil, fmt.Errorf("kvctl: list commands: %w", err)
+	}
+	for _, p := range pairs {
+		if len(p.Key) < systemKeyIDOffset {
+			return nil, fmt.Errorf("kvctl: malformed command key %x", p.Key)
 		}
-		if !ok {
-			return commands, nil
-		}
-		if len(key) < systemKeyIDOffset {
-			return nil, fmt.Errorf("kvctl: malformed command key %x", key)
-		}
-		id := string(key[systemKeyIDOffset:])
-		name, peerID, spec, err := shmevent.DecodeCommandPayloadFull(value)
+		id := string(p.Key[systemKeyIDOffset:])
+		name, peerID, spec, err := shmevent.DecodeCommandPayloadFull(p.Value)
 		if err != nil {
 			return nil, fmt.Errorf("kvctl: list commands: decode %s: %w", id, err)
 		}
 		commands = append(commands, Command{ID: id, Name: name, PeerID: string(peerID), Spec: string(spec)})
-		lo = append(append([]byte{}, key...), 0x00)
 	}
+	return commands, nil
 }
 
 // Station is a device's operational description -- what it's called and
@@ -511,25 +510,22 @@ func ListStations() ([]Station, error) {
 	}
 	lo, hi := shmevent.StationKeyBounds()
 	var stations []Station
-	for {
-		key, value, ok, err := sess.ListRange(ctx, lo, hi)
-		if err != nil {
-			return nil, fmt.Errorf("kvctl: list stations: %w", err)
+	pairs, err := sess.ScanRange(ctx, lo, hi, 0, 0, shmclient.RangeOrderAsc)
+	if err != nil {
+		return nil, fmt.Errorf("kvctl: list stations: %w", err)
+	}
+	for _, p := range pairs {
+		if len(p.Key) < systemKeyIDOffset {
+			return nil, fmt.Errorf("kvctl: malformed station key %x", p.Key)
 		}
-		if !ok {
-			return stations, nil
-		}
-		if len(key) < systemKeyIDOffset {
-			return nil, fmt.Errorf("kvctl: malformed station key %x", key)
-		}
-		peerID := string(key[systemKeyIDOffset:])
-		name, attrs, err := shmevent.DecodeStationPayload(value)
+		peerID := string(p.Key[systemKeyIDOffset:])
+		name, attrs, err := shmevent.DecodeStationPayload(p.Value)
 		if err != nil {
 			return nil, fmt.Errorf("kvctl: list stations: decode %s: %w", peerID, err)
 		}
 		stations = append(stations, Station{PeerID: peerID, Name: name, Attrs: string(attrs)})
-		lo = append(append([]byte{}, key...), 0x00)
 	}
+	return stations, nil
 }
 
 // CreateGroupCommand implements `mage addcommandtogroup <commandID>
@@ -578,21 +574,18 @@ func ListGroupsForCommand(commandID string) ([]string, error) {
 		return nil, err
 	}
 	var groupIDs []string
-	for {
-		key, _, ok, err := sess.ListRange(ctx, lo, hi)
-		if err != nil {
-			return nil, fmt.Errorf("kvctl: list groups for command: %w", err)
-		}
-		if !ok {
-			return groupIDs, nil
-		}
-		_, groupID, err := shmevent.ParseGroupCommandKey(key)
+	pairs, err := sess.ScanRange(ctx, lo, hi, 0, 0, shmclient.RangeOrderAsc)
+	if err != nil {
+		return nil, fmt.Errorf("kvctl: list groups for command: %w", err)
+	}
+	for _, p := range pairs {
+		_, groupID, err := shmevent.ParseGroupCommandKey(p.Key)
 		if err != nil {
 			return nil, err
 		}
 		groupIDs = append(groupIDs, string(groupID))
-		lo = append(append([]byte{}, key...), 0x00)
 	}
+	return groupIDs, nil
 }
 
 // AddPeerToGroup implements `mage addpeertogroup <peerID> <groupID>`:
@@ -640,21 +633,18 @@ func ListGroupsForPeer(peerID string) ([]string, error) {
 		return nil, err
 	}
 	var groupIDs []string
-	for {
-		key, _, ok, err := sess.ListRange(ctx, lo, hi)
-		if err != nil {
-			return nil, fmt.Errorf("kvctl: list groups for peer: %w", err)
-		}
-		if !ok {
-			return groupIDs, nil
-		}
-		_, groupID, err := shmevent.ParsePeerGroupKey(key)
+	pairs, err := sess.ScanRange(ctx, lo, hi, 0, 0, shmclient.RangeOrderAsc)
+	if err != nil {
+		return nil, fmt.Errorf("kvctl: list groups for peer: %w", err)
+	}
+	for _, p := range pairs {
+		_, groupID, err := shmevent.ParsePeerGroupKey(p.Key)
 		if err != nil {
 			return nil, err
 		}
 		groupIDs = append(groupIDs, string(groupID))
-		lo = append(append([]byte{}, key...), 0x00)
 	}
+	return groupIDs, nil
 }
 
 // isPermittedForCommand reports whether peerID may submit/execute
@@ -672,15 +662,12 @@ func isPermittedForCommand(ctx context.Context, sess *shmclient.Session, peerID,
 	if err != nil {
 		return false, err
 	}
-	for {
-		key, _, ok, err := sess.ListRange(ctx, lo, hi)
-		if err != nil {
-			return false, err
-		}
-		if !ok {
-			return false, nil
-		}
-		_, groupID, err := shmevent.ParseGroupCommandKey(key)
+	pairs, err := sess.ScanRange(ctx, lo, hi, 0, 0, shmclient.RangeOrderAsc)
+	if err != nil {
+		return false, err
+	}
+	for _, p := range pairs {
+		_, groupID, err := shmevent.ParseGroupCommandKey(p.Key)
 		if err != nil {
 			return false, err
 		}
@@ -696,6 +683,6 @@ func isPermittedForCommand(ctx context.Context, sess *shmclient.Session, peerID,
 		if _, err := sess.Get(ctx, string(peerGroupKey)); err == nil {
 			return true, nil
 		}
-		lo = append(append([]byte{}, key...), 0x00)
 	}
+	return false, nil
 }

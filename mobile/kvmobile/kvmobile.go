@@ -1142,20 +1142,16 @@ func LogQuery(kind, unitID, since, until, limit string) (string, error) {
 func logQuery(ctx context.Context, sess *shmclient.Session, kind, unitID string, start, end time.Time, limit int) ([]logrecord.Record, error) {
 	lo, hi := logrecord.ScanBounds(kind, unitID, start, end)
 	records := []logrecord.Record{}
-	for limit <= 0 || len(records) < limit {
-		key, value, ok, err := sess.ListRange(ctx, lo, hi)
-		if err != nil {
-			return nil, fmt.Errorf("kvmobile: log query: %w", err)
-		}
-		if !ok {
-			break
-		}
-		rec, err := logrecord.Decode(value)
+	pairs, err := sess.ScanRange(ctx, lo, hi, max(limit, 0), 0, shmclient.RangeOrderAsc)
+	if err != nil {
+		return nil, fmt.Errorf("kvmobile: log query: %w", err)
+	}
+	for _, p := range pairs {
+		rec, err := logrecord.Decode(p.Value)
 		if err != nil {
 			return nil, fmt.Errorf("kvmobile: log query: decode record: %w", err)
 		}
 		records = append(records, rec)
-		lo = append(append([]byte{}, key...), 0x00)
 	}
 	return records, nil
 }
