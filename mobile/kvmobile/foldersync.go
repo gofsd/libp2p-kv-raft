@@ -71,7 +71,7 @@ func (f *folderSync) saveLocations() error {
 }
 
 func callListener(fn func()) {
-	defer func() { recover() }()
+	defer func() { _ = recover() }()
 	fn()
 }
 

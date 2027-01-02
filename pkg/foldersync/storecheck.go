@@ -67,7 +67,7 @@ func CheckStore(ctx context.Context, s Store) []string {
 		}
 		if _, err := t.Write([]byte(content)); err != nil {
 			bad("writing the temp file of %q: %v", p, err)
-			t.Abort()
+			_ = t.Abort()
 			return false
 		}
 		if err := t.Commit(); err != nil {
@@ -147,7 +147,7 @@ func CheckStore(ctx context.Context, s Store) []string {
 		if leftover, _ := io.ReadAll(t); len(leftover) != 0 {
 			bad("Abort left %d bytes behind for the next attempt", len(leftover))
 		}
-		t.Abort()
+		_ = t.Abort()
 	}
 
 	// Two versions of one path, both half received: each has its own temp
@@ -163,13 +163,13 @@ func CheckStore(ctx context.Context, s Store) []string {
 			if leftover, _ := io.ReadAll(t2); len(leftover) != 0 {
 				bad("a second version's temp file holds %d bytes of the first's", len(leftover))
 			}
-			t2.Abort()
+			_ = t2.Abort()
 		}
 		if t1, err := s.OpenTemp("two-versions.txt", digest('1')); err == nil {
 			if kept, _ := io.ReadAll(t1); string(kept) != "bytes of version one" {
 				bad("aborting one version's temp file disturbed the other's: %q", kept)
 			}
-			t1.Abort()
+			_ = t1.Abort()
 		}
 	}
 
@@ -234,7 +234,7 @@ func CheckStore(ctx context.Context, s Store) []string {
 	// the engine upstream already checked.
 	for _, hostile := range []string{"../outside.txt", "/abs.txt", "a/../../b.txt"} {
 		if t, err := s.OpenTemp(hostile, digest('f')); err == nil {
-			t.Abort()
+			_ = t.Abort()
 			bad("OpenTemp(%q) was accepted", hostile)
 		}
 		if rc, err := s.Open(hostile, 0); err == nil {

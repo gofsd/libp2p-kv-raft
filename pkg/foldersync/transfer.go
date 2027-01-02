@@ -72,14 +72,14 @@ func (e *Engine) copyLocal(f *folder, from, path string, want Version) error {
 	if err != nil {
 		return err
 	}
-	tmp.Abort() // a partial from an earlier network attempt is not worth splicing
+	_ = tmp.Abort() // a partial from an earlier network attempt is not worth splicing
 	if tmp, err = f.store.OpenTemp(path, want.SHA256); err != nil {
 		return err
 	}
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(tmp, h), src)
 	if err != nil || n != want.Size || hex.EncodeToString(h.Sum(nil)) != want.SHA256 {
-		tmp.Abort()
+		_ = tmp.Abort()
 		return errors.New("the local copy is not the wanted bytes")
 	}
 	return tmp.Commit()
@@ -95,11 +95,11 @@ func (e *Engine) fetchFrom(ctx context.Context, f *folder, peer, path string, wa
 	h := sha256.New()
 	have, err := io.Copy(h, tmp)
 	if err != nil {
-		tmp.Abort()
+		_ = tmp.Abort()
 		return err
 	}
 	if have > want.Size {
-		tmp.Abort()
+		_ = tmp.Abort()
 		return errors.New("the partial file is longer than the file; discarded")
 	}
 
@@ -179,7 +179,7 @@ func (e *Engine) fetchFrom(ctx context.Context, f *folder, peer, path string, wa
 		}
 		if !control {
 			if have+int64(len(chunk)) > want.Size {
-				tmp.Abort()
+				_ = tmp.Abort()
 				return errors.New("more bytes arrived than the file holds")
 			}
 			if _, err := tmp.Write(chunk); err != nil {
@@ -203,7 +203,7 @@ func (e *Engine) fetchFrom(ctx context.Context, f *folder, peer, path string, wa
 		got := hex.EncodeToString(h.Sum(nil))
 		if have != want.Size || got != want.SHA256 || end.SHA256 != want.SHA256 {
 			// Wrong bytes are worth nothing to resume from.
-			tmp.Abort()
+			_ = tmp.Abort()
 			return fmt.Errorf("received %d of %d bytes with digest %.12s, wanted %.12s", have, want.Size, got, want.SHA256)
 		}
 		return tmp.Commit()
