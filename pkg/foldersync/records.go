@@ -151,7 +151,7 @@ func ValidateAlias(alias string) error {
 		return fmt.Errorf("foldersync: alias must be 1 to 32 characters, got %d", len(alias))
 	}
 	for _, r := range alias {
-		if !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9') && r != '-' {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
 			return fmt.Errorf("foldersync: alias %q may hold only a-z, 0-9 and '-'", alias)
 		}
 	}
@@ -334,7 +334,7 @@ func validDigest(s string) bool {
 		return false
 	}
 	for _, r := range s {
-		if !(r >= '0' && r <= '9') && !(r >= 'a' && r <= 'f') {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
 			return false
 		}
 	}

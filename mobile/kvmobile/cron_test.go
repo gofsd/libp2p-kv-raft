@@ -3,6 +3,7 @@ package kvmobile
 import (
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,7 +111,7 @@ func TestCronScheduleDispatchesACommandFromADevice(t *testing.T) {
 	// The command the schedule named actually ran, with the schedule's
 	// inputs -- which is the whole claim this package makes.
 	pollUntilTrue(t, 30*time.Second, func() (bool, error) {
-		return handler.calls > 0, nil
+		return atomic.LoadInt32(&handler.calls) > 0, nil
 	})
 
 	StopCronServe()
