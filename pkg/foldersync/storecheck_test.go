@@ -88,7 +88,7 @@ func (b *brokenStore) OpenTemp(p, digest string) (TempFile, error) {
 	}
 	if b.truncateOnReopen {
 		if t, err := b.OSStore.OpenTemp(p, digest); err == nil {
-			t.Abort()
+			_ = t.Abort()
 		}
 	}
 	t, err := b.OSStore.OpenTemp(p, digest)

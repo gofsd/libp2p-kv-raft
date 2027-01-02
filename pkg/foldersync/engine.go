@@ -711,7 +711,7 @@ func (e *Engine) answerProposals(ctx context.Context, f *folder, v *view, own Fo
 				continue
 			}
 			s, synced := f.state.Synced[path]
-			keep = !(en.State == EntryCommitted && synced && s.Rev == en.Rev)
+			keep = en.State != EntryCommitted || !synced || s.Rev != en.Rev
 		}
 		if !keep {
 			delete(f.promised, h)
