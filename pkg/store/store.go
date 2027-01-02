@@ -157,6 +157,42 @@ func scanRange(db dbExecer, start, end []byte, limit int) ([]KV, error) {
 	return out, rows.Err()
 }
 
+// ScanRangePage is ScanRange bounded for a caller that has to fit the answer
+// into one message: at most limit pairs (limit must be positive), stopping
+// early once the keys and values returned exceed maxBytes, and last key first
+// if descending. more reports whether the range holds further pairs past the
+// last one returned.
+//
+// A page never stops at maxBytes before its second pair. A descending caller
+// continues from the last key it saw, and since both bounds are inclusive that
+// key comes back as the next page's first pair -- a page of one oversized pair
+// would then repeat forever.
+func (s *Store) ScanRangePage(start, end []byte, limit, maxBytes int, descending bool) (page []KV, more bool, err error) {
+	query := `SELECT key, value FROM kv WHERE key >= ? AND key <= ? ORDER BY key LIMIT ?`
+	if descending {
+		query = `SELECT key, value FROM kv WHERE key >= ? AND key <= ? ORDER BY key DESC LIMIT ?`
+	}
+	rows, err := s.db.Query(query, start, end, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+
+	size := 0
+	for rows.Next() {
+		if len(page) == limit || (len(page) >= 2 && size >= maxBytes) {
+			return page, true, nil
+		}
+		var kv KV
+		if err := rows.Scan(&kv.Key, &kv.Value); err != nil {
+			return nil, false, err
+		}
+		size += len(kv.Key) + len(kv.Value)
+		page = append(page, kv)
+	}
+	return page, false, rows.Err()
+}
+
 // ScanPrefix returns every stored pair whose key begins with prefix,
 // ascending by key -- the same prefixUpperBound range trick CountPrefix
 // already uses (key >= prefix AND key < prefixUpperBound(prefix)), except

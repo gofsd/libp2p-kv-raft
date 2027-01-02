@@ -590,6 +590,81 @@ func NewListRange(start, end []byte) (Msg, error) {
 	return m, nil
 }
 
+// RangePair is one stored key/value pair of a listRange answer.
+type RangePair struct {
+	Key   []byte
+	Value []byte
+}
+
+// NewListRangePage builds a listRange request Msg for up to limit pairs at
+// once (limit 0 is the single-pair form NewListRange builds), last key first
+// if descending. Read the answer with ListRangeAnswer, which also recognizes
+// a node too old to know about either.
+func NewListRangePage(start, end []byte, limit uint32, descending bool) (Msg, error) {
+	m, err := NewListRange(start, end)
+	if err != nil {
+		return Msg{}, err
+	}
+	m.ListRange().SetLimit(limit)
+	m.ListRange().SetDescending(descending)
+	return m, nil
+}
+
+// SetListRangePairs fills a listRange response's batched form. pairs is
+// always set, even to an empty list: its presence is what tells the caller
+// this node understood limit.
+func SetListRangePairs(grp Event_listRange, pairs []RangePair, more bool) error {
+	list, err := grp.NewPairs(int32(len(pairs)))
+	if err != nil {
+		return fmt.Errorf("shmevent: list_range pairs: %w", err)
+	}
+	for i, p := range pairs {
+		if err := list.At(i).SetKey(p.Key); err != nil {
+			return fmt.Errorf("shmevent: list_range pair %d: %w", i, err)
+		}
+		if err := list.At(i).SetValue(p.Value); err != nil {
+			return fmt.Errorf("shmevent: list_range pair %d: %w", i, err)
+		}
+	}
+	grp.SetMore(more)
+	return nil
+}
+
+// ListRangeAnswer reads a listRange response in either form. batched is false
+// if the answering node used the single-pair one, in which case pairs holds
+// at most the *first* pair in the range -- even if descending was asked for --
+// and more is true whenever it holds one, since that form cannot say.
+func ListRangeAnswer(grp Event_listRange) (pairs []RangePair, more, batched bool, err error) {
+	if !grp.HasPairs() {
+		key, err := grp.Key()
+		if err != nil {
+			return nil, false, false, fmt.Errorf("shmevent: list_range key: %w", err)
+		}
+		if len(key) == 0 {
+			return nil, false, false, nil
+		}
+		value, err := grp.Value()
+		if err != nil {
+			return nil, false, false, fmt.Errorf("shmevent: list_range value: %w", err)
+		}
+		return []RangePair{{Key: key, Value: value}}, true, false, nil
+	}
+	list, err := grp.Pairs()
+	if err != nil {
+		return nil, false, true, fmt.Errorf("shmevent: list_range pairs: %w", err)
+	}
+	pairs = make([]RangePair, list.Len())
+	for i := range pairs {
+		if pairs[i].Key, err = list.At(i).Key(); err != nil {
+			return nil, false, true, fmt.Errorf("shmevent: list_range pair %d key: %w", i, err)
+		}
+		if pairs[i].Value, err = list.At(i).Value(); err != nil {
+			return nil, false, true, fmt.Errorf("shmevent: list_range pair %d value: %w", i, err)
+		}
+	}
+	return pairs, grp.More(), true, nil
+}
+
 // NewLogAppend builds a logAppend Msg: a pkg/logrecord append -- key must
 // start with the reserved log-key prefix.
 func NewLogAppend(key, value []byte) (Msg, error) {
@@ -695,6 +770,17 @@ func Encode(m Msg, priv PrivateKey) ([]byte, error) {
 	return m.Message().Marshal()
 }
 
+// eventSize is the Event struct's size in this build's schema. The generated
+// code only has it as a literal inside NewRootEvent, so it is read off a
+// fresh message rather than written down a second time.
+var eventSize = func() capnp.ObjectSize {
+	m, err := newMsg()
+	if err != nil {
+		panic(err) // allocating an empty in-memory message cannot fail
+	}
+	return capnp.Struct(m).Size()
+}()
+
 // writableCopy returns a deep copy of m in a fresh, growable-arena
 // message. capnp.Unmarshal (Decode's own first step) builds its message
 // on a fixed-capacity arena wrapping the exact bytes it was given, with
@@ -707,19 +793,30 @@ func Encode(m Msg, priv PrivateKey) ([]byte, error) {
 // package hands back to a caller needs to tolerate exactly that kind of
 // mutation, so Decode always returns a writable copy instead of the raw
 // unmarshaled struct.
+//
+// The copy is at least as large as m's own struct, not just as large as this
+// build's schema says an Event is. CopyFrom silently drops whatever doesn't
+// fit, so a fixed-size copy loses any field a newer schema added past the
+// current size -- and crc32Of/signedPayload, which run on the copy, then
+// reject the message as corrupt instead of ignoring the field. It is never
+// smaller than this build's own size either: a struct from an older schema
+// (or a canonically trimmed one) still has to accept every setter here.
 func writableCopy(m Msg) (Msg, error) {
 	_, seg, err := capnp.NewMessage(capnp.SingleSegment(nil))
 	if err != nil {
 		return Msg{}, fmt.Errorf("shmevent: writable copy: new message: %w", err)
 	}
-	root, err := NewRootEvent(seg)
+	size := capnp.Struct(m).Size()
+	size.DataSize = max(size.DataSize, eventSize.DataSize)
+	size.PointerCount = max(size.PointerCount, eventSize.PointerCount)
+	root, err := capnp.NewRootStruct(seg, size)
 	if err != nil {
 		return Msg{}, fmt.Errorf("shmevent: writable copy: new root: %w", err)
 	}
-	if err := capnp.Struct(root).CopyFrom(capnp.Struct(m)); err != nil {
+	if err := root.CopyFrom(capnp.Struct(m)); err != nil {
 		return Msg{}, fmt.Errorf("shmevent: writable copy: %w", err)
 	}
-	return root, nil
+	return Msg(root), nil
 }
 
 // Decode parses buf as a capnp Event message and verifies its CRC32

@@ -193,10 +193,8 @@ func (n *nodeJournal) Append(ctx context.Context, key, value []byte) error {
 }
 
 // Range reads the whole range, unpaginated. ScanRange is itself a cursor
-// walk issuing one round trip per pair (see its doc comment), so this
-// costs what the equivalent hand-written ListRange loop elsewhere in this
-// repo costs and carries no "the whole answer must fit in one message"
-// risk.
+// walk over pages (see its doc comment), so this carries no "the whole
+// answer must fit in one message" risk.
 func (n *nodeJournal) Range(ctx context.Context, lo, hi []byte) ([]Pair, error) {
 	sess, err := n.session(ctx)
 	if err != nil {

@@ -8,6 +8,19 @@ tracks *changes*, not a full feature description).
 
 ## [Unreleased]
 
+### Changed
+- **A message carrying fields this build doesn't know is accepted, not rejected as corrupt**, in both
+  `pkg/shmevent` and `web-app/src/shmevent`. Decoding used to check the CRC over a copy cut down to
+  the known schema, so a newer peer's extra field read as a `crc32 mismatch`. Only builds from here on
+  tolerate one -- see `api/shmevent.capnp`'s "Adding a field to an existing variant" for what older
+  nodes accept. `api/shmevent_wire_fixture.json` gains `future_cases`, which pin it for both languages.
+- **`listRange` can return a page of pairs** (`limit`, `descending`, `more`, `pairs`) instead of one
+  pair per round trip, last key first if asked. Every `list*`/`logquery`/`rangescan` path in
+  `pkg/kvctl` and `mobile/kvmobile`, and `dialQueryCommandLog`'s remote read, uses it; "latest" reads
+  (`latestcommandlog`, `listexecutions`) now read from the end instead of walking the whole log. A
+  request without `limit` is answered exactly as before, and an older node is detected and read the
+  old way.
+
 ### Added
 - **`examples/luacmd`**, a worked example letting a command's body be a Lua script
   ([gopher-lua](https://github.com/yuin/gopher-lua)) instead of Go: the source is a

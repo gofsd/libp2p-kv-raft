@@ -33,6 +33,19 @@ var testRegistryMu sync.Mutex
 func startChannelDataplaneTestNode(t *testing.T, dir string) *Node {
 	t.Helper()
 	n := startExecuteTestNode(t, dir)
+	registerTestNode(t, n)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go ipc.Serve(ctx, n.peerID, dir, n.ed25519Priv, func(ctx context.Context, m shmevent.Msg, crc uint32, sig []byte) shmevent.Msg {
+		return n.handleShmEvent(ctx, m, crc, sig, n.localCaller())
+	})
+	return n
+}
+
+// registerTestNode makes n reachable through pkg/ipc.Call -- see
+// startChannelDataplaneTestNode on why that goes through the registry.
+func registerTestNode(t *testing.T, n *Node) {
+	t.Helper()
 	reg, err := registry.Open()
 	if err != nil {
 		t.Fatalf("registry.Open: %v", err)
@@ -45,17 +58,11 @@ func startChannelDataplaneTestNode(t *testing.T, dir string) *Node {
 	// here costs nothing and keeps that out of every test that starts a
 	// node.
 	testRegistryMu.Lock()
-	err = reg.Put(registry.NodeInfo{PeerID: n.peerID, DataDir: dir})
+	err = reg.Put(registry.NodeInfo{PeerID: n.peerID, DataDir: n.cfg.DataDir})
 	testRegistryMu.Unlock()
 	if err != nil {
 		t.Fatalf("registry.Put: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go ipc.Serve(ctx, n.peerID, dir, n.ed25519Priv, func(ctx context.Context, m shmevent.Msg, crc uint32, sig []byte) shmevent.Msg {
-		return n.handleShmEvent(ctx, m, crc, sig, n.localCaller())
-	})
-	return n
 }
 
 // listenChannelSessionUntilClaimed polls sess.ListenChannel until an

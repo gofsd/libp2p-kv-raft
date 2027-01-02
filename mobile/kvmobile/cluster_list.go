@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/gofsd/libp2p-kv-raft/pkg/shmclient"
 	"github.com/gofsd/libp2p-kv-raft/pkg/shmevent"
 )
 
@@ -74,24 +75,20 @@ func ListClusterMembers() (string, error) {
 
 	lo, hi := shmevent.ClusterMemberKeyBounds()
 	members := []ClusterMember{}
-	for {
-		key, value, ok, err := sess.ListRange(ctx, lo, hi)
-		if err != nil {
-			return "", fmt.Errorf("kvmobile: list cluster members: %w", err)
+	pairs, err := sess.ScanRange(ctx, lo, hi, 0, 0, shmclient.RangeOrderAsc)
+	if err != nil {
+		return "", fmt.Errorf("kvmobile: list cluster members: %w", err)
+	}
+	for _, p := range pairs {
+		if len(p.Key) < 3 {
+			return "", fmt.Errorf("kvmobile: malformed cluster-member key %x", p.Key)
 		}
-		if !ok {
-			break
-		}
-		if len(key) < 3 {
-			return "", fmt.Errorf("kvmobile: malformed cluster-member key %x", key)
-		}
-		peerID := string(key[3:])
-		_, role, err := shmevent.DecodeClusterMemberPayload(value)
+		peerID := string(p.Key[3:])
+		_, role, err := shmevent.DecodeClusterMemberPayload(p.Value)
 		if err != nil {
 			return "", fmt.Errorf("kvmobile: decode member record for %s: %w", peerID, err)
 		}
 		members = append(members, ClusterMember{PeerID: peerID, Role: shmevent.RoleName(role)})
-		lo = append(append([]byte{}, key...), 0x00)
 	}
 
 	out, err := json.Marshal(members)

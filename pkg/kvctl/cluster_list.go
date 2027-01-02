@@ -126,25 +126,25 @@ func ListClusterMembers(localPeerID string) ([]ClusterMember, error) {
 	defer cancel()
 
 	lo, hi := shmevent.ClusterMemberKeyBounds()
+	sess, err := shmclient.Open(ctx, localPeerID)
+	if err != nil {
+		return nil, fmt.Errorf("listnodes: %w", err)
+	}
 	var members []ClusterMember
-	for {
-		key, value, ok, err := shmclient.ListRange(ctx, localPeerID, lo, hi)
-		if err != nil {
-			return nil, fmt.Errorf("listnodes: %w", err)
+	pairs, err := sess.ScanRange(ctx, lo, hi, 0, 0, shmclient.RangeOrderAsc)
+	if err != nil {
+		return nil, fmt.Errorf("listnodes: %w", err)
+	}
+	for _, p := range pairs {
+		if len(p.Key) < 3 {
+			return nil, fmt.Errorf("listnodes: malformed cluster-member key %x", p.Key)
 		}
-		if !ok {
-			break
-		}
-		if len(key) < 3 {
-			return nil, fmt.Errorf("listnodes: malformed cluster-member key %x", key)
-		}
-		peerID := string(key[3:])
-		_, role, err := shmevent.DecodeClusterMemberPayload(value)
+		peerID := string(p.Key[3:])
+		_, role, err := shmevent.DecodeClusterMemberPayload(p.Value)
 		if err != nil {
 			return nil, fmt.Errorf("listnodes: decode member record for %s: %w", peerID, err)
 		}
 		members = append(members, ClusterMember{PeerID: peerID, Role: shmevent.RoleName(role)})
-		lo = append(append([]byte{}, key...), 0x00)
 	}
 
 	sort.Slice(members, func(i, j int) bool { return members[i].PeerID < members[j].PeerID })

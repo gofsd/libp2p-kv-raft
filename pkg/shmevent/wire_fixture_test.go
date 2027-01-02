@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	capnp "capnproto.org/go/capnp/v3"
+
 	"github.com/gofsd/libp2p-kv-raft/pkg/e2edata"
 	"github.com/gofsd/libp2p-kv-raft/pkg/logrecord"
 	"github.com/gofsd/libp2p-kv-raft/pkg/shmevent"
@@ -35,6 +37,14 @@ type wireFixture struct {
 	SigningKeySeedHex string            `json:"signing_key_seed_hex"`
 	PublicKeyHex      string            `json:"public_key_hex"`
 	Cases             []wireFixtureCase `json:"cases"`
+	// FutureCases are messages from schemas newer than this one -- see
+	// futureFixtureCases.
+	FutureCases []futureFixtureCase `json:"future_cases"`
+}
+
+type futureFixtureCase struct {
+	Name       string `json:"name"`
+	EncodedHex string `json:"encoded_hex"`
 }
 
 type wireFixtureCase struct {
@@ -118,6 +128,9 @@ func wireFixtureCases(t *testing.T) []struct {
 			"sender_peer_id": "12D3KooWSenderExample", "value": "payload",
 		})},
 		{"list_range", fromEvent("list_range", map[string]string{"start": "aaa", "end": "zzz"})},
+		{"list_range_page", fromEvent("list_range", map[string]string{
+			"start": "aaa", "end": "zzz", "limit": "50", "descending": "true",
+		})},
 		{"log_append", fromEvent("log_append", map[string]string{
 			"key": "0x01636d647265713a78", "value": "record-bytes",
 		})},
@@ -187,12 +200,150 @@ func wireFixtureCases(t *testing.T) []struct {
 			{Op: shmevent.TxnOpSet, Key: []byte("a"), Value: []byte("1")},
 			{Op: shmevent.TxnOpCompareAbsent, Key: []byte("b")},
 		}))},
-		// The other list-carrying variant: List(Data) rather than a struct
+		{"list_range_pairs_direct", direct(listRangePage(
+			[]shmevent.RangePair{{Key: []byte("b"), Value: []byte("2")}, {Key: []byte("a"), Value: []byte{}}}, true))},
+		// Present but empty: what tells an empty page from an older node's
+		// answer, so both sides have to keep it apart from an absent one.
+		{"list_range_no_pairs_direct", direct(listRangePage(nil, false))},
+		// The last list-carrying variant: List(Data) rather than a struct
 		// list, and equally invisible to the JSON shape.
 		{"dial_query_command_log_records_direct", direct(shmevent.NewDialQueryCommandLogResponse(
 			[]logrecord.Record{
 				{Kind: "cmdexec", UnitID: "beef", Timestamp: time.Unix(1700000000, 0).UTC(), AuthorPeerID: "12D3KooWAuthorExample"},
 			}))},
+	}
+}
+
+// listRangePage builds a batched listRange answer.
+func listRangePage(pairs []shmevent.RangePair, more bool) (shmevent.Msg, error) {
+	m, err := shmevent.NewListRangePage([]byte("a"), []byte("z"), 2, true)
+	if err != nil {
+		return shmevent.Msg{}, err
+	}
+	return m, shmevent.SetListRangePairs(m.ListRange(), pairs, more)
+}
+
+// futureFixtureCases builds getOwnAddr messages (id 7, addr "addr") that also
+// carry something this schema doesn't define, standing in for what a newer
+// node would send. getOwnAddr because it uses almost none of the Event struct,
+// leaving room inside the current size as well as past it.
+func futureFixtureCases(t *testing.T) []struct {
+	name string
+	msg  shmevent.Msg
+} {
+	t.Helper()
+	build := func(size capnp.ObjectSize, set func(capnp.Struct) error) shmevent.Msg {
+		t.Helper()
+		_, seg, err := capnp.NewMessage(capnp.SingleSegment(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := capnp.NewRootStruct(seg, size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := shmevent.Msg(st)
+		m.SetId(7)
+		m.SetGetOwnAddr()
+		if err := m.GetOwnAddr().SetAddr("addr"); err != nil {
+			t.Fatal(err)
+		}
+		if err := set(st); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	now, err := shmevent.NewGetOwnAddr()
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := capnp.Struct(now).Size()
+	wider := capnp.ObjectSize{DataSize: size.DataSize + 8, PointerCount: size.PointerCount + 1}
+
+	return []struct {
+		name string
+		msg  shmevent.Msg
+	}{
+		{"data_field_in_spare_bits", build(size, func(s capnp.Struct) error {
+			s.SetUint64(capnp.DataOffset(size.DataSize-8), 1)
+			return nil
+		})},
+		{"pointer_field_in_spare_slot", build(size, func(s capnp.Struct) error {
+			return s.SetData(size.PointerCount-1, []byte("future"))
+		})},
+		{"data_field_past_current_size", build(wider, func(s capnp.Struct) error {
+			s.SetUint64(capnp.DataOffset(size.DataSize), 1)
+			return nil
+		})},
+		{"pointer_field_past_current_size", build(wider, func(s capnp.Struct) error {
+			return s.SetData(size.PointerCount, []byte("future"))
+		})},
+	}
+}
+
+// TestFieldsFromANewerSchemaAreIgnored is the forward-compatibility rule
+// api/shmevent.capnp states: a field this build doesn't know neither fails the
+// crc nor the signature, and doesn't stop the message being edited into its
+// own response. web-app's tests read the same messages from the fixture.
+func TestFieldsFromANewerSchemaAreIgnored(t *testing.T) {
+	priv := ed25519.NewKeyFromSeed(fixtureSeed())
+	pub := priv.Public().(ed25519.PublicKey)
+	for _, c := range futureFixtureCases(t) {
+		t.Run(c.name, func(t *testing.T) {
+			buf, err := shmevent.Encode(c.msg, priv)
+			if err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+			m, crc, sig, err := shmevent.Decode(buf)
+			if err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			if err := shmevent.Verify(pub, m, crc, sig); err != nil {
+				t.Fatalf("Verify: %v", err)
+			}
+			if addr, err := m.GetOwnAddr().Addr(); err != nil || addr != "addr" {
+				t.Fatalf("addr = %q, %v", addr, err)
+			}
+			if err := m.GetOwnAddr().SetAddr("a different, longer address"); err != nil {
+				t.Fatalf("SetAddr on the decoded message: %v", err)
+			}
+			again, err := shmevent.Encode(m, priv)
+			if err != nil {
+				t.Fatalf("re-Encode: %v", err)
+			}
+			if _, _, _, err := shmevent.Decode(again); err != nil {
+				t.Fatalf("Decode of the edited message: %v", err)
+			}
+		})
+	}
+}
+
+// TestDecodeWidensASmallerStruct is the opposite direction: a struct narrower
+// than this schema's, as an older one would send, must still accept every
+// setter -- a generated one panics on a slot its struct doesn't have.
+func TestDecodeWidensASmallerStruct(t *testing.T) {
+	priv := ed25519.NewKeyFromSeed(fixtureSeed())
+	_, seg, err := capnp.NewMessage(capnp.SingleSegment(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := capnp.NewRootStruct(seg, capnp.ObjectSize{DataSize: 8, PointerCount: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := shmevent.Msg(st)
+	m.SetListRange()
+	buf, err := shmevent.Encode(m, priv)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	got, _, _, err := shmevent.Decode(buf)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	pairs := []shmevent.RangePair{{Key: []byte("k"), Value: []byte("v")}}
+	if err := shmevent.SetListRangePairs(got.ListRange(), pairs, true); err != nil {
+		t.Fatalf("SetListRangePairs: %v", err)
 	}
 }
 
@@ -223,6 +374,7 @@ func TestWireFixture(t *testing.T) {
 			"Cross-language wire fixture for api/shmevent.capnp: one encoded message per",
 			"interesting union variant, produced by pkg/shmevent and read back by both",
 			"pkg/shmevent (TestWireFixture) and web-app/src/shmevent (tests::go_fixture).",
+			"future_cases carry fields no schema defines yet; both must ignore them.",
 			"Regenerate with: go test ./pkg/shmevent -run TestWireFixture -update-wire-fixture",
 		},
 		SigningKeySeedHex: hex.EncodeToString(seed),
@@ -263,6 +415,14 @@ func TestWireFixture(t *testing.T) {
 			Crc32:      crc,
 			Signed:     signed,
 		})
+	}
+
+	for _, c := range futureFixtureCases(t) {
+		encoded, err := shmevent.Encode(c.msg, priv)
+		if err != nil {
+			t.Fatalf("%s: Encode: %v", c.name, err)
+		}
+		got.FutureCases = append(got.FutureCases, futureFixtureCase{Name: c.name, EncodedHex: hex.EncodeToString(encoded)})
 	}
 
 	rendered, err := json.MarshalIndent(got, "", "  ")

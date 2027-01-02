@@ -61,7 +61,9 @@ pub mod shmevent_capnp {
     include!(concat!(env!("OUT_DIR"), "/shmevent_capnp.rs"));
 }
 
-use capnp::message::{Builder as MessageBuilder, ReaderOptions};
+use capnp::message::{
+    Builder as MessageBuilder, Reader as MessageReader, ReaderOptions, ReaderSegments, SegmentArray,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use shmevent_capnp::event;
 use std::collections::BTreeMap;
@@ -99,6 +101,14 @@ pub type DataField = Option<Vec<u8>>;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TxnOp {
     pub op: u8,
+    pub key: DataField,
+    pub value: DataField,
+}
+
+/// One pair of a batched [`Body::ListRange`] answer, mirroring
+/// `api/shmevent.capnp`'s `KeyValue`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyValue {
     pub key: DataField,
     pub value: DataField,
 }
@@ -169,11 +179,18 @@ pub enum Body {
         sender_peer_id: String,
         value: DataField,
     },
+    /// `pairs` is `None` unless the request set a non-zero `limit` *and* the
+    /// answering node is new enough to know about it -- see the variant's
+    /// comment in `api/shmevent.capnp`.
     ListRange {
         start: DataField,
         end: DataField,
         key: DataField,
         value: DataField,
+        limit: u32,
+        descending: bool,
+        more: bool,
+        pairs: Option<Vec<KeyValue>>,
     },
     LogAppend {
         key: DataField,
@@ -530,8 +547,15 @@ fn write_body(mut root: event::Builder<'_>, body: &Body) -> Result<(), Error> {
             end,
             key,
             value,
+            limit,
+            descending,
+            more,
+            pairs,
         } => {
             let mut g = root.reborrow().init_list_range();
+            g.set_limit(*limit);
+            g.set_descending(*descending);
+            g.set_more(*more);
             if let Some(v) = start {
                 g.set_start(v);
             }
@@ -543,6 +567,20 @@ fn write_body(mut root: event::Builder<'_>, body: &Body) -> Result<(), Error> {
             }
             if let Some(v) = value {
                 g.set_value(v);
+            }
+            if let Some(pairs) = pairs {
+                let n = u32::try_from(pairs.len())
+                    .map_err(|_| Error(format!("list_range: too many pairs: {}", pairs.len())))?;
+                let mut list = g.init_pairs(n);
+                for (i, pair) in (0u32..).zip(pairs) {
+                    let mut dst = list.reborrow().get(i);
+                    if let Some(k) = &pair.key {
+                        dst.set_key(k);
+                    }
+                    if let Some(v) = &pair.value {
+                        dst.set_value(v);
+                    }
+                }
             }
         }
         Body::LogAppend { key, value } => {
@@ -963,6 +1001,21 @@ fn read_body(root: event::Reader<'_>) -> Result<Body, Error> {
             end: read_data(g.has_end(), g.get_end())?,
             key: read_data(g.has_key(), g.get_key())?,
             value: read_data(g.has_value(), g.get_value())?,
+            limit: g.get_limit(),
+            descending: g.get_descending(),
+            more: g.get_more(),
+            pairs: if g.has_pairs() {
+                let mut pairs = Vec::new();
+                for pair in g.get_pairs()?.iter() {
+                    pairs.push(KeyValue {
+                        key: read_data(pair.has_key(), pair.get_key())?,
+                        value: read_data(pair.has_value(), pair.get_value())?,
+                    });
+                }
+                Some(pairs)
+            } else {
+                None
+            },
         },
         Which::LogAppend(g) => Body::LogAppend {
             key: read_data(g.has_key(), g.get_key())?,
@@ -1190,6 +1243,35 @@ pub fn crc32_of(m: &Msg) -> Result<u32, Error> {
     Ok(crc32fast::hash(&canonical_with_crc(m, 0)?))
 }
 
+/// [`crc32_of`] for a message as it arrived rather than as a [`Msg`]. The two
+/// differ when the sender's schema is newer than this build's: a `Msg` holds
+/// only the fields this build knows, so a crc over one rebuilt from it covers
+/// less than the sender's did and never matches.
+///
+/// capnp has no generated way to null a pointer field, hence the edit on the
+/// bytes. Canonical form makes it a small one: a single segment, whose first
+/// word is the root pointer and whose second is the root struct's first data
+/// word, with the pointer section right after the data. crc32 is bytes 4..8 of
+/// that first data word and signature is the first pointer, both fixed by the
+/// schema for good. Canonicalizing again then drops the unreferenced signature.
+fn received_crc32<S: ReaderSegments>(message: &MessageReader<S>) -> Result<u32, Error> {
+    let mut words = message.canonicalize()?;
+    let bytes = capnp::Word::words_to_bytes_mut(&mut words);
+    let data_words = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+    let pointers = u16::from_le_bytes([bytes[6], bytes[7]]);
+    if data_words > 0 {
+        bytes[12..16].fill(0);
+    }
+    if pointers > 0 {
+        let signature = 8 * (1 + data_words);
+        bytes[signature..signature + 8].fill(0);
+    }
+    let segments: [&[u8]; 1] = [bytes];
+    let unsigned = MessageReader::new(SegmentArray::new(&segments), ReaderOptions::new());
+    let canonical = unsigned.canonicalize()?;
+    Ok(crc32fast::hash(capnp::Word::words_to_bytes(&canonical)))
+}
+
 /// What [`sign`]/[`verify`] operate on: the canonical encoding with `crc32`
 /// set to `crc` and `signature` unset -- `pkg/shmevent.signedPayload`.
 fn signed_payload(m: &Msg, crc: u32) -> Result<Vec<u8>, Error> {
@@ -1275,11 +1357,16 @@ fn check_sizes(body: &Body) -> Result<(), Error> {
             end,
             key,
             value,
+            pairs,
+            ..
         } => {
             check("start", start)?;
             check("end", end)?;
             check("key", key)?;
             check("value", value)?;
+            for pair in pairs.iter().flatten() {
+                check("pairs.value", &pair.value)?;
+            }
         }
         Body::ChannelSend { chunk, .. } | Body::ChannelPoll { chunk, .. } => {
             check("chunk", chunk)?
@@ -1327,6 +1414,13 @@ pub fn encode(m: &Msg, priv_key: Option<&SigningKey>) -> Result<Vec<u8>, Error> 
 /// decoded fields. Does not check the signature -- a caller that needs
 /// authenticity calls [`verify`] once it knows which public key to check
 /// against. Matches `pkg/shmevent.Decode`.
+///
+/// A field this build's schema doesn't know is ignored, since the crc is
+/// computed over the message as received. It is also dropped: [`Msg`] has
+/// nowhere to keep it, so [`verify`] rebuilds a payload without it and refuses
+/// the message. That only affects a caller that verifies messages from a newer
+/// build; the one here ([`crate::app`]) verifies its own tab's requests, and
+/// responses are not verified on this side (see `pkg/ipc.Call` on why).
 pub fn decode(buf: &[u8]) -> Result<(Msg, u32, Vec<u8>), Error> {
     let message_reader =
         capnp::serialize::read_message(&mut std::io::Cursor::new(buf), ReaderOptions::new())?;
@@ -1337,7 +1431,7 @@ pub fn decode(buf: &[u8]) -> Result<(Msg, u32, Vec<u8>), Error> {
         body: read_body(root)?,
     };
     let want_crc = root.get_crc32();
-    let got_crc = crc32_of(&m)?;
+    let got_crc = received_crc32(&message_reader)?;
     if got_crc != want_crc {
         return Err(Error(format!(
             "crc32 mismatch: got {got_crc:#x}, message says {want_crc:#x}"
@@ -1562,11 +1656,26 @@ fn body_to_fields(body: &Body) -> BTreeMap<String, String> {
             end,
             key,
             value,
+            limit,
+            descending,
+            more,
+            pairs,
         } => {
             data(&mut f, "start", start);
             data(&mut f, "end", end);
             data(&mut f, "key", key);
             data(&mut f, "value", value);
+            if *limit != 0 {
+                f.insert("limit".into(), limit.to_string());
+            }
+            if *descending {
+                f.insert("descending".into(), "true".into());
+            }
+            if *more {
+                f.insert("more".into(), "true".into());
+            }
+            // pairs is a list -- omitted for the same reason txn's ops are.
+            let _ = pairs;
         }
         Body::LogAppend { key, value } => {
             data(&mut f, "key", key);
@@ -1858,6 +1967,11 @@ fn body_from_fields(event: &str, fields: &BTreeMap<String, String>) -> Result<Bo
             end: data("end")?,
             key: data("key")?,
             value: data("value")?,
+            limit: u32::try_from(int("limit")?)
+                .map_err(|_| Error(format!("{event}.limit: out of range")))?,
+            descending: flag("descending"),
+            more: flag("more"),
+            pairs: None,
         },
         "log_append" => Body::LogAppend {
             key: data("key")?,

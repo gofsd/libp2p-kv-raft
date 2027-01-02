@@ -113,6 +113,19 @@ fn sample_bodies() -> Vec<Body> {
             end: data(b"zzz"),
             key: data(b"mmm"),
             value: data(b"val"),
+            limit: 50,
+            descending: true,
+            more: true,
+            pairs: Some(vec![
+                KeyValue {
+                    key: data(b"nnn"),
+                    value: data(b"v1"),
+                },
+                KeyValue {
+                    key: data(b"ooo"),
+                    value: data(b""),
+                },
+            ]),
         },
         Body::LogAppend {
             key: data(b"\x01log-key"),
@@ -577,6 +590,13 @@ mod go_fixture {
         signing_key_seed_hex: String,
         public_key_hex: String,
         cases: Vec<Case>,
+        future_cases: Vec<FutureCase>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct FutureCase {
+        name: String,
+        encoded_hex: String,
     }
 
     #[derive(serde::Deserialize)]
@@ -630,6 +650,40 @@ mod go_fixture {
             if case.signed {
                 verify(&verifying_key, &msg, crc, &sig)
                     .unwrap_or_else(|e| panic!("{}: verify Go signature: {e}", case.name));
+            }
+        }
+    }
+
+    /// Messages from a schema newer than this one: the unknown part is
+    /// ignored, and everything this build does know still reads correctly.
+    #[test]
+    fn fields_from_a_newer_schema_are_ignored() {
+        let f = fixture();
+        assert!(!f.future_cases.is_empty(), "fixture has no future cases");
+        for case in &f.future_cases {
+            let buf = hex_decode(&case.encoded_hex).unwrap();
+            let (msg, _, _) = decode(&buf).unwrap_or_else(|e| panic!("{}: {e}", case.name));
+            assert_eq!(
+                msg,
+                Msg::with_id(
+                    7,
+                    Body::GetOwnAddr {
+                        addr: "addr".into()
+                    }
+                ),
+                "{}",
+                case.name
+            );
+
+            // Ignoring the unknown must not turn into ignoring corruption: a
+            // flipped bit anywhere in the root struct's data section, unknown
+            // fields included, is still caught. After the 8-byte framing
+            // comes the root pointer, which gives that section's length.
+            let data_words = usize::from(u16::from_le_bytes([buf[12], buf[13]]));
+            for at in 16..16 + 8 * data_words {
+                let mut bad = buf.clone();
+                bad[at] ^= 1;
+                assert!(decode(&bad).is_err(), "{}: byte {at}", case.name);
             }
         }
     }

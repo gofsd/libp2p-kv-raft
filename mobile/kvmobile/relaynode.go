@@ -9,6 +9,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 
+	"github.com/gofsd/libp2p-kv-raft/pkg/shmclient"
 	"github.com/gofsd/libp2p-kv-raft/pkg/shmevent"
 )
 
@@ -163,23 +164,19 @@ func ListRelayNodes() (string, error) {
 	defer cancel()
 	lo, hi := shmevent.BootstrapNodeKeyBounds()
 	nodes := []RelayNode{}
-	for {
-		key, value, ok, err := sess.ListRange(ctx, lo, hi)
+	pairs, err := sess.ScanRange(ctx, lo, hi, 0, 0, shmclient.RangeOrderAsc)
+	if err != nil {
+		return "", fmt.Errorf("kvmobile: list relay nodes: %w", err)
+	}
+	for _, p := range pairs {
+		if len(p.Key) < systemKeyIDOffset {
+			return "", fmt.Errorf("kvmobile: malformed relay node key %x", p.Key)
+		}
+		addr, priority, err := shmevent.DecodeBootstrapNodeMetadata(string(p.Value))
 		if err != nil {
-			return "", fmt.Errorf("kvmobile: list relay nodes: %w", err)
+			return "", fmt.Errorf("kvmobile: decode relay node %x: %w", p.Key, err)
 		}
-		if !ok {
-			break
-		}
-		if len(key) < systemKeyIDOffset {
-			return "", fmt.Errorf("kvmobile: malformed relay node key %x", key)
-		}
-		addr, priority, err := shmevent.DecodeBootstrapNodeMetadata(string(value))
-		if err != nil {
-			return "", fmt.Errorf("kvmobile: decode relay node %x: %w", key, err)
-		}
-		nodes = append(nodes, RelayNode{PeerID: string(key[systemKeyIDOffset:]), Multiaddr: addr, Priority: int(priority)})
-		lo = append(append([]byte{}, key...), 0x00)
+		nodes = append(nodes, RelayNode{PeerID: string(p.Key[systemKeyIDOffset:]), Multiaddr: addr, Priority: int(priority)})
 	}
 	sort.SliceStable(nodes, func(i, j int) bool { return nodes[i].Priority < nodes[j].Priority })
 	out, err := json.Marshal(nodes)

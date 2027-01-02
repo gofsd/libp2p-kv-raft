@@ -211,11 +211,11 @@ lexicographic byte order over the raw key bytes) on the current node, one JSON o
 `order` is `asc` (the default) or `desc`, `skip` drops that many pairs from the front of that order,
 and `limit` caps how many come back (`0`/`""` = unlimited) -- so the three compose as an ordinary
 offset/limit page, with `desc` + `skip` counting back from the end of the range rather than forward
-from its start. Ascending stops reading as soon as it holds `skip`+`limit` pairs; descending cannot,
-because the `listRange` wire primitive only answers with the *first* pair at or after a lower bound
-and has no reverse form, so it walks the whole range to find its end (see
-`shmclient.Session.ScanRange`, which both this and the Android binding share, for why a `descending`
-wire field was deliberately not added for it). It isn't scoped to
+from its start. Either order reads a page at a time (`listRange`'s `limit`/`descending`/`pairs`, up to
+256 pairs per round trip) and stops as soon as it holds `skip`+`limit` pairs. A node built before
+those fields existed answers one pair per round trip and only ascending, which
+`shmclient.Session.ScanRange` -- shared by this, the Android binding and every `list*` target --
+recognizes and falls back to. It isn't scoped to
 just ordinary data — it can see this project's own reserved namespaces too
 (`shmevent.SystemKeyPrefix`, `pkg/logrecord`'s prefix) — but that's not a new privilege: every
 `kvctl`/`kvctl-cli` call only ever reaches the *local* daemon over shmring IPC, the same

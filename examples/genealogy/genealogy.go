@@ -228,9 +228,7 @@ func Query(unitID string, start, end time.Time, limit int) ([]Event, error) {
 }
 
 // allEvents fetches unitID's full genealogy history (no time bound) --
-// Ancestors/Descendants' own building block, same "no reverse-scan
-// primitive, pay for a full walk" tradeoff pkg/kvctl.LatestCommandLog's own
-// doc comment already accepts for this stack.
+// Ancestors/Descendants' own building block.
 func allEvents(unitID string) ([]Event, error) {
 	return Query(unitID, time.Unix(0, 0), time.Now(), 0)
 }

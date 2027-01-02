@@ -250,6 +250,49 @@ func TestScanRange(t *testing.T) {
 	}
 }
 
+func TestScanRangePage(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "sqlite"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	for _, k := range []string{"a", "b", "c", "d"} {
+		if err := s.Set([]byte(k), []byte("12345")); err != nil { // 6 bytes a pair
+			t.Fatalf("Set: %v", err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name            string
+		limit, maxBytes int
+		descending      bool
+		want            string
+		more            bool
+	}{
+		{"under both caps", 10, 1000, false, "abcd", false},
+		{"limit equal to what's there", 4, 1000, false, "abcd", false},
+		{"limit", 3, 1000, false, "abc", true},
+		{"descending", 3, 1000, true, "dcb", true},
+		{"one, from the tail", 1, 1000, true, "d", true},
+		{"bytes", 10, 18, false, "abc", true},
+		// A lone pair would leave a descending caller, whose bounds are
+		// inclusive, asking for that same pair again forever.
+		{"bytes under one pair", 10, 1, true, "dc", true},
+	} {
+		got, more, err := s.ScanRangePage([]byte("a"), []byte("d"), tc.limit, tc.maxBytes, tc.descending)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		var keys string
+		for _, kv := range got {
+			keys += string(kv.Key)
+		}
+		if keys != tc.want || more != tc.more {
+			t.Errorf("%s: got %q, more %v; want %q, %v", tc.name, keys, more, tc.want, tc.more)
+		}
+	}
+}
+
 func TestScanPrefix(t *testing.T) {
 	s, err := store.Open(filepath.Join(t.TempDir(), "sqlite"))
 	if err != nil {
